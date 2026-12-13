@@ -34,6 +34,8 @@ type Config struct {
 	TrustFolder     bool          // answer the folder-trust dialog for the given project dir
 	RequireCodeMode bool          // stop and fail when Code Mode does not come up
 	AllowedRoots    []string      // when set, project_dir must be inside one of these
+	CodeMode        bool          // turn Code Mode on in workers (DELEGATE_CODE_MODE=0 turns it off, for benchmarks)
+	AppendPrompt    string        // file passed to workers as --append-system-prompt-file (DELEGATE_WORKER_PROMPT_FILE)
 }
 
 // AllowedPermissionModes are the modes start_worker accepts. bypassPermissions
@@ -61,6 +63,7 @@ func DefaultConfig() Config {
 		StartupTimeout:  90 * time.Second,
 		TrustFolder:     true,
 		RequireCodeMode: true,
+		CodeMode:        true,
 	}
 	if v := os.Getenv("CLAUDE_CONFIG_DIR"); v != "" {
 		c.ClaudeDir = v
@@ -85,6 +88,11 @@ func DefaultConfig() Config {
 			c.AllowedRoots = append(c.AllowedRoots, filepath.Clean(r))
 		}
 	}
+	if v := os.Getenv("DELEGATE_CODE_MODE"); v == "0" || v == "false" || v == "off" {
+		c.CodeMode = false
+		c.RequireCodeMode = false
+	}
+	c.AppendPrompt = os.Getenv("DELEGATE_WORKER_PROMPT_FILE")
 	return c
 }
 
@@ -303,7 +311,7 @@ func (s *Service) Start(ctx context.Context, p StartParams) (WorkerInfo, error) 
 		_ = s.api.Remove(ctx, old.Terminal)
 	}
 
-	settings, err := WorkerSettingsJSON()
+	settings, err := WorkerSettingsJSON(s.cfg.CodeMode)
 	if err != nil {
 		return WorkerInfo{}, err
 	}
@@ -316,11 +324,18 @@ func (s *Service) Start(ctx context.Context, p StartParams) (WorkerInfo, error) 
 		"--name", "delegate: " + id,
 		"--settings", settings,
 	}
+	if s.cfg.AppendPrompt != "" {
+		argv = append(argv, "--append-system-prompt-file", s.cfg.AppendPrompt)
+	}
+	codeModeEnv := "1"
+	if !s.cfg.CodeMode {
+		codeModeEnv = "0"
+	}
 	t, err := s.api.Run(ctx, hc.RunParams{
 		Argv:   argv,
 		Cwd:    dir,
 		Name:   terminalName(id),
-		Env:    map[string]string{"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"},
+		Env:    map[string]string{"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": codeModeEnv},
 		Labels: map[string]string{"delegate": "worker", "delegate-worker": id},
 		// No Keep: Herdr would bring a lost terminal back with a resume
 		// command that has neither --settings nor --permission-mode, or as a

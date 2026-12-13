@@ -3,6 +3,8 @@ package mcpserver
 
 import (
 	"context"
+	"log"
+	"os"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -21,8 +23,19 @@ Status blocked means the worker needs approval for a risky command. You may appr
 
 // New builds the MCP server.
 func New(svc *delegate.Service, version string) *mcp.Server {
+	ov, err := LoadOverrides()
+	if err != nil {
+		log.Printf("DELEGATE_TEXT_FILE: %v (using the built-in texts)", err)
+	}
+	instructions := Instructions
+	if ov.Instructions != "" {
+		instructions = ov.Instructions
+	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "delegate", Title: "Claude Code delegate", Version: version},
-		&mcp.ServerOptions{Instructions: Instructions})
+		&mcp.ServerOptions{Instructions: instructions})
+	if p := os.Getenv("DELEGATE_TRACE_FILE"); p != "" {
+		s.AddReceivingMiddleware(traceMiddleware(p))
+	}
 
 	f, t := false, true
 	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true}
@@ -32,8 +45,8 @@ func New(svc *delegate.Service, version string) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "list_workers",
-		Description: "List workers (one interactive Claude Code session per project folder) with their status: idle, working, done, blocked, error, dead, starting. " +
-			"Call it before start_worker: an idle worker for the same folder can take the next task and keeps its context.",
+		Description: ov.tool("list_workers", "List workers (one interactive Claude Code session per project folder) with their status: idle, working, done, blocked, error, dead, starting. "+
+			"Call it before start_worker: an idle worker for the same folder can take the next task and keeps its context."),
 		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, ListOut, error) {
 		ws, err := svc.List(ctx)
@@ -42,9 +55,9 @@ func New(svc *delegate.Service, version string) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "start_worker",
-		Description: "Start an interactive Claude Code worker with Code Mode in project_dir (absolute path; ask the user if the folder is unclear) " +
-			"and wait until it is ready, up to ~90 s. Returns the worker name to pass to the other tools. " +
-			"Fails with code_mode_unavailable if Code Mode does not come up.",
+		Description: ov.tool("start_worker", "Start an interactive Claude Code worker with Code Mode in project_dir (absolute path; ask the user if the folder is unclear) "+
+			"and wait until it is ready, up to ~90 s. Returns the worker name to pass to the other tools. "+
+			"Fails with code_mode_unavailable if Code Mode does not come up."),
 		Annotations: acting,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in StartIn) (*mcp.CallToolResult, delegate.WorkerInfo, error) {
 		wi, err := svc.Start(ctx, delegate.StartParams{
@@ -55,9 +68,9 @@ func New(svc *delegate.Service, version string) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "send_task",
-		Description: "Send a task to an idle worker. The worker cannot see this chat, so the prompt must stand on its own: the goal, the files or area, " +
-			"what not to touch, and 'end with a short report: what changed, what was checked, open issues'. " +
-			"Returns task_id at once; then call wait. Sending again while it works would duplicate the work.",
+		Description: ov.tool("send_task", "Send a task to an idle worker. The worker cannot see this chat, so the prompt must stand on its own: the goal, the files or area, "+
+			"what not to touch, and 'end with a short report: what changed, what was checked, open issues'. "+
+			"Returns task_id at once; then call wait. Sending again while it works would duplicate the work."),
 		Annotations: acting,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SendIn) (*mcp.CallToolResult, delegate.SendResult, error) {
 		r, err := svc.Send(ctx, in.Worker, in.Prompt)
@@ -66,9 +79,9 @@ func New(svc *delegate.Service, version string) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "wait",
-		Description: "Wait for the worker's current task, event-driven, for at most timeout_s (1-50, default 45). " +
-			"Status: done (result included), blocked (question and screen included: see respond for what you may approve yourself), " +
-			"timeout (still working: call wait again, do not resend the task), error, dead, idle (task did not start).",
+		Description: ov.tool("wait", "Wait for the worker's current task, event-driven, for at most timeout_s (1-50, default 45). "+
+			"Status: done (result included), blocked (question and screen included: see respond for what you may approve yourself), "+
+			"timeout (still working: call wait again, do not resend the task), error, dead, idle (task did not start)."),
 		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in WaitIn) (*mcp.CallToolResult, delegate.WaitResult, error) {
 		r, err := svc.Wait(ctx, in.Worker, time.Duration(in.TimeoutS)*time.Second, in.MaxChars)
@@ -77,8 +90,8 @@ func New(svc *delegate.Service, version string) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "get_result",
-		Description: "Read a task's result from the worker's transcript: final answer, whether Code Mode was used, tool calls, tokens. " +
-			"Use it when wait's answer was truncated, for stats, or for an older task_id (default: the last task).",
+		Description: ov.tool("get_result", "Read a task's result from the worker's transcript: final answer, whether Code Mode was used, tool calls, tokens. "+
+			"Use it when wait's answer was truncated, for stats, or for an older task_id (default: the last task)."),
 		Annotations: readOnly,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in ResultIn) (*mcp.CallToolResult, delegate.Result, error) {
 		r, err := svc.Result(ctx, in.Worker, in.TaskID, in.MaxChars)
@@ -87,9 +100,9 @@ func New(svc *delegate.Service, version string) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "respond",
-		Description: "Answer a blocked worker. It is usually asking for permission. Approve by yourself only actions inside the project folder that can be undone there; " +
-			"for git push, reset --hard, clean, deletes outside the folder or sudo, show the user the command and pass their decision. answer = yes (first option), no (cancel), a digit (that option) or free text; " +
-			"or keys = raw key names (enter, esc, up, down, 1...).",
+		Description: ov.tool("respond", "Answer a blocked worker. It is usually asking for permission. Approve by yourself only actions inside the project folder that can be undone there; "+
+			"for git push, reset --hard, clean, deletes outside the folder or sudo, show the user the command and pass their decision. answer = yes (first option), no (cancel), a digit (that option) or free text; "+
+			"or keys = raw key names (enter, esc, up, down, 1...)."),
 		Annotations: acting,
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in RespondIn) (*mcp.CallToolResult, delegate.RespondResult, error) {
 		r, err := svc.Respond(ctx, in.Worker, in.Answer, in.Keys)
@@ -98,8 +111,8 @@ func New(svc *delegate.Service, version string) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "stop_worker",
-		Description: "Stop a worker and forget it, when the user is done with the project or asks to stop it; idle workers otherwise stay for follow-up tasks. " +
-			"The conversation stays on disk; the answer says how to resume it by hand.",
+		Description: ov.tool("stop_worker", "Stop a worker and forget it, when the user is done with the project or asks to stop it; idle workers otherwise stay for follow-up tasks. "+
+			"The conversation stays on disk; the answer says how to resume it by hand."),
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: &t, OpenWorldHint: &f},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in WorkerIn) (*mcp.CallToolResult, delegate.StopResult, error) {
 		r, err := svc.Stop(ctx, in.Worker)
