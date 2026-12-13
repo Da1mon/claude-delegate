@@ -69,7 +69,7 @@ func readUsage(path string) Usage {
 						Name string `json:"name"`
 					} `json:"content"`
 					Usage *struct {
-						In int64 `json:"input_tokens"`
+						In  int64 `json:"input_tokens"`
 						Out int64 `json:"output_tokens"`
 						CW  int64 `json:"cache_creation_input_tokens"`
 						CR  int64 `json:"cache_read_input_tokens"`
