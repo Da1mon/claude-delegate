@@ -8,7 +8,16 @@
 //   - writes a canned turn to ~/.claude/projects/<slug>/<session-id>.jsonl,
 //     with one REPL tool call, so the result reads as Code Mode;
 //   - asks for permission (blocked, kind=permission) when the prompt
-//     mentions "git push": "1" allows it, Esc declines.
+//     mentions "git push": "1" allows it, Esc declines;
+//   - shows a menu without Yes (blocked, kind=question) when the prompt
+//     mentions "pick one": a digit picks that option;
+//   - ends its turn with a background command still running when the prompt
+//     mentions "in the background" (an interim answer), then goes on when
+//     the command "ends" and writes the final answer;
+//   - hangs (idle, writes nothing) when the prompt mentions "hang";
+//   - reports growing context usage (1000 cached tokens more per turn);
+//   - records its command line in $CLAUDE_CONFIG_DIR/fake-argv/<session>.json,
+//     so tests can check the flags delegate passed.
 //
 // Environment: CLAUDE_CONFIG_DIR (default ~/.claude), FAKE_CLAUDE_DELAY
 // (how long a task "works", default 1s), FAKE_CLAUDE_TRUST=0 skips the trust
@@ -40,6 +49,9 @@ func main() {
 		sessionID = "fake-session"
 	}
 	f := &fake{in: bufio.NewReader(os.Stdin), session: sessionID}
+	if err := recordArgs(sessionID, args); err != nil {
+		fmt.Fprintln(os.Stderr, "fakeclaude:", err)
+	}
 	restore := rawTTY()
 	err := f.run()
 	restore()
@@ -177,6 +189,19 @@ func (f *fake) readLine() (string, error) {
 	}
 }
 
+// recordArgs writes the command line delegate started the fake with.
+func recordArgs(session string, args []string) error {
+	dir := filepath.Join(claudeDir(), "fake-argv")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	b, err := json.Marshal(args)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, filepath.Base(session)+".json"), b, 0o600) //nolint:gosec // a test helper, its own folder
+}
+
 func (f *fake) task(prompt string) error {
 	start := time.Now()
 	status("working")
@@ -188,6 +213,22 @@ func (f *fake) task(prompt string) error {
 	time.Sleep(delay)
 
 	answer := "FAKE-RESULT: " + prompt
+	switch {
+	case strings.Contains(prompt, "hang"):
+		// A live claude with a blank screen: idle, and no answer anywhere.
+		return nil
+	case strings.Contains(prompt, "in the background"):
+		return f.background(prompt, delay, start)
+	case strings.Contains(prompt, "pick one"):
+		status("blocked", "kind=question")
+		out("\nWhich one?\n❯ 1. Alpha\n  2. Beta\n")
+		choice, err := f.digit()
+		if err != nil {
+			return err
+		}
+		status("working")
+		answer = fmt.Sprintf("FAKE-RESULT: picked option %c", choice)
+	}
 	if strings.Contains(prompt, "git push") {
 		status("blocked", "kind=permission")
 		out("\nBash command\n\n  git push origin main\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No, and tell Claude what to do differently (esc)\n")
@@ -204,6 +245,71 @@ func (f *fake) task(prompt string) error {
 	}
 	out("\n%s\n", answer)
 	return f.writeTurn(prompt, answer, time.Since(start))
+}
+
+// digit waits for a digit key.
+func (f *fake) digit() (byte, error) {
+	for {
+		c, err := f.in.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		if c >= '1' && c <= '9' {
+			return c, nil
+		}
+	}
+}
+
+// background writes a turn that starts a command in the background and ends
+// with an interim answer, waits (idle) while the command "runs", then gets
+// the task-notification, works again and writes the final answer.
+func (f *fake) background(prompt string, delay time.Duration, start time.Time) error {
+	f.turns++
+	tool := fmt.Sprintf("toolu_bg_%d", f.turns)
+	task := fmt.Sprintf("bgtask%d", f.turns)
+	cwd, _ := os.Getwd()
+	recs := []any{
+		map[string]any{"type": "user", "sessionId": f.session, "cwd": cwd,
+			"message": map[string]any{"role": "user", "content": prompt}},
+		map[string]any{"type": "assistant", "message": map[string]any{"id": "msg_" + tool, "role": "assistant",
+			"content": []any{map[string]any{"type": "tool_use", "id": tool, "name": "Bash",
+				"input": map[string]any{"command": "sleep 3; echo built", "description": "Build in the background", "run_in_background": true}}},
+			"usage": f.usage()}},
+		map[string]any{"type": "user", "message": map[string]any{"role": "user",
+			"content": []any{map[string]any{"type": "tool_result", "tool_use_id": tool,
+				"content": "Command running in background with ID: " + task + ". You will be notified when it completes."}}},
+			"toolUseResult": map[string]any{"backgroundTaskId": task}},
+		map[string]any{"type": "assistant", "message": map[string]any{"id": "msg_i_" + tool, "role": "assistant",
+			"content": []any{map[string]any{"type": "text", "text": "FAKE-INTERIM: started the build"}},
+			"usage":   f.usage()}},
+		map[string]any{"type": "system", "subtype": "turn_duration", "durationMs": time.Since(start).Milliseconds()},
+	}
+	if err := f.write(recs); err != nil {
+		return err
+	}
+	out("\nFAKE-INTERIM: started the build\n\n> ")
+	status("idle")
+	time.Sleep(3 * delay) // the background command runs; the session is idle
+	status("working")
+	out("\n● Background command completed\n")
+	time.Sleep(delay)
+	final := "FAKE-RESULT: the build finished"
+	recs = []any{
+		map[string]any{"type": "user", "message": map[string]any{"role": "user",
+			"content": "<task-notification>\n<task-id>" + task + "</task-id>\n<tool-use-id>" + tool +
+				"</tool-use-id>\n<status>completed</status>\n</task-notification>"}},
+		map[string]any{"type": "assistant", "message": map[string]any{"id": "msg_f_" + tool, "role": "assistant",
+			"content": []any{map[string]any{"type": "text", "text": final}},
+			"usage":   f.usage()}},
+		map[string]any{"type": "system", "subtype": "turn_duration", "durationMs": delay.Milliseconds()},
+	}
+	out("\n%s\n", final)
+	return f.write(recs)
+}
+
+// usage is a response's usage: the context grows by 1000 tokens a turn.
+func (f *fake) usage() map[string]any {
+	return map[string]any{"input_tokens": 12, "cache_read_input_tokens": 1000 * f.turns, "output_tokens": 30}
 }
 
 // permission waits for "1" (allow) or Esc / "2" (decline).
@@ -255,6 +361,27 @@ func slug(dir string) string {
 
 // writeTurn appends one finished turn in Claude Code's transcript format.
 func (f *fake) writeTurn(prompt, answer string, took time.Duration) error {
+	cwd, _ := os.Getwd()
+	f.turns++
+	tool := fmt.Sprintf("toolu_fake_%d", f.turns)
+	return f.write([]any{
+		map[string]any{"type": "user", "sessionId": f.session, "cwd": cwd,
+			"message": map[string]any{"role": "user", "content": prompt}},
+		map[string]any{"type": "assistant", "message": map[string]any{"id": "msg_" + tool, "role": "assistant",
+			"content": []any{map[string]any{"type": "tool_use", "id": tool, "name": "REPL",
+				"input": map[string]any{"code": "await $`ls`.text()"}}},
+			"usage": map[string]any{"input_tokens": 10, "output_tokens": 20}}},
+		map[string]any{"type": "user", "message": map[string]any{"role": "user",
+			"content": []any{map[string]any{"type": "tool_result", "tool_use_id": tool, "content": "ok"}}}},
+		map[string]any{"type": "assistant", "message": map[string]any{"id": "msg_a_" + tool, "role": "assistant",
+			"content": []any{map[string]any{"type": "text", "text": answer}},
+			"usage":   f.usage()}},
+		map[string]any{"type": "system", "subtype": "turn_duration", "durationMs": took.Milliseconds()},
+	})
+}
+
+// write appends records to the session's transcript.
+func (f *fake) write(records []any) error {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
@@ -269,22 +396,6 @@ func (f *fake) writeTurn(prompt, answer string, took time.Duration) error {
 		return err
 	}
 	defer func() { _ = file.Close() }()
-	f.turns++
-	tool := fmt.Sprintf("toolu_fake_%d", f.turns)
-	records := []any{
-		map[string]any{"type": "user", "sessionId": f.session, "cwd": cwd,
-			"message": map[string]any{"role": "user", "content": prompt}},
-		map[string]any{"type": "assistant", "message": map[string]any{"role": "assistant",
-			"content": []any{map[string]any{"type": "tool_use", "id": tool, "name": "REPL",
-				"input": map[string]any{"code": "await $`ls`.text()"}}},
-			"usage": map[string]any{"input_tokens": 10, "output_tokens": 20}}},
-		map[string]any{"type": "user", "message": map[string]any{"role": "user",
-			"content": []any{map[string]any{"type": "tool_result", "tool_use_id": tool, "content": "ok"}}}},
-		map[string]any{"type": "assistant", "message": map[string]any{"role": "assistant",
-			"content": []any{map[string]any{"type": "text", "text": answer}},
-			"usage":   map[string]any{"input_tokens": 12, "output_tokens": 30}}},
-		map[string]any{"type": "system", "subtype": "turn_duration", "durationMs": took.Milliseconds()},
-	}
 	enc := json.NewEncoder(file)
 	for _, r := range records {
 		if err := enc.Encode(r); err != nil {

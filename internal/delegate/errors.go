@@ -19,6 +19,7 @@ const (
 	CodeWorkerNotBlocked    = "worker_not_blocked"
 	CodeCodeModeUnavailable = "code_mode_unavailable"
 	CodeStartupStuck        = "startup_stuck"
+	CodeContextFull         = "context_full"
 	CodeInvalidArgs         = "invalid_args"
 	CodeTaskNotFound        = "task_not_found"
 	CodeTranscriptNotFound  = "transcript_not_found"

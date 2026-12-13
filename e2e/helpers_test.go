@@ -5,6 +5,7 @@ package e2e
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,9 +18,14 @@ import (
 type session struct {
 	t  *testing.T
 	cs *mcp.ClientSession
+	// bin is the delegate binary; state is its registry folder, which the
+	// wait command must share.
+	bin, state string
 }
 
-func connect(t *testing.T) *session {
+// connect starts bin/delegate (or $DELEGATE_BIN) over MCP with a registry of
+// its own; env adds variables for the server.
+func connect(t *testing.T, env ...string) *session {
 	t.Helper()
 	bin, err := filepath.Abs(firstNonEmpty(os.Getenv("DELEGATE_BIN"), "../bin/delegate"))
 	if err != nil {
@@ -30,14 +36,38 @@ func connect(t *testing.T) *session {
 	}
 	cmd := exec.Command(bin)
 	// Keep the test's handles out of the real registry.
-	cmd.Env = append(os.Environ(), "DELEGATE_STATE_DIR="+t.TempDir())
+	state := t.TempDir()
+	cmd.Env = append(append(os.Environ(), "DELEGATE_STATE_DIR="+state), env...)
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "e2e", Version: "1"}, nil).
 		Connect(context.Background(), &mcp.CommandTransport{Command: cmd}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cs.Close() })
-	return &session{t: t, cs: cs}
+	return &session{t: t, cs: cs, bin: bin, state: state}
+}
+
+// waitCLI runs `delegate wait --worker w` as an orchestrator in a Claude
+// Code session would in the background, and returns its exit code and the
+// JSON it printed.
+func (s *session) waitCLI(worker string, timeout time.Duration) (int, map[string]any) {
+	s.t.Helper()
+	cmd := exec.Command(s.bin, "wait", "--worker", worker, "--timeout", timeout.String())
+	cmd.Env = append(os.Environ(), "DELEGATE_STATE_DIR="+s.state)
+	out, err := cmd.Output()
+	code := 0
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		code = ee.ExitCode()
+	} else if err != nil {
+		s.t.Fatalf("delegate wait: %v", err)
+	}
+	var r map[string]any
+	if jerr := json.Unmarshal(out, &r); jerr != nil {
+		s.t.Fatalf("delegate wait printed no JSON (exit %d): %q", code, out)
+	}
+	s.t.Logf("delegate wait: exit %d status=%v", code, r["status"])
+	return code, r
 }
 
 // call runs a tool and decodes its structured result; tool errors fail the test

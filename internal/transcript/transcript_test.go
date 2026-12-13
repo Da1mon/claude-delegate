@@ -158,3 +158,58 @@ func TestPastedPromptIsATask(t *testing.T) {
 		t.Fatalf("turns = %+v, %v", turns, err)
 	}
 }
+
+func TestBackgroundWorkAndContext(t *testing.T) {
+	turns, err := ParseFile("testdata/background.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 2 {
+		t.Fatalf("turns = %d, want 2", len(turns))
+	}
+	// Turn 1 started a background command, ended ("STARTED"), and went on
+	// by itself after the task-notification: not interim any more, and its
+	// answer is the one written after the notification.
+	t1 := turns[0]
+	if t1.Interim() || t1.Answer != "The build finished: bgdone." || !t1.Finished {
+		t.Fatalf("turn 1 = %+v", t1)
+	}
+	if got := t1.LastUsage.Context(); got != 7+1300+60 {
+		t.Errorf("turn 1 context = %d", got)
+	}
+	// Turn 2: the watcher was killed, the dev server still runs.
+	t2 := turns[1]
+	if !t2.Interim() || len(t2.PendingBackground) != 1 || t2.PendingBackground[0] != "Bash: npm run dev" {
+		t.Fatalf("turn 2 pending = %v", t2.PendingBackground)
+	}
+	// The subagent's usage (sidechain) is not the session's context.
+	if got := ContextTokens(turns); got != 4+1550+10 {
+		t.Errorf("context = %d", got)
+	}
+	if ContextTokens(nil) != 0 {
+		t.Error("empty transcript has no context")
+	}
+	// Merge keeps the later usage and both pending lists.
+	m := t1.Merge(t2)
+	if m.LastUsage != t2.LastUsage || !m.Interim() {
+		t.Errorf("merge = %+v", m)
+	}
+}
+
+func TestBackgroundTruncatedTranscript(t *testing.T) {
+	// Only the start is written so far: the command is still pending, and
+	// a label longer than 80 characters is cut.
+	long := strings.Repeat("x", 120)
+	in := `{"type":"user","message":{"role":"user","content":"go"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a1","name":"Agent","input":{"prompt":"` + long + `","run_in_background":true}}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a2","name":"Bash","input":{"command":"ls","run_in_background":false}}]}}
+`
+	turns, err := Parse(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := turns[0].PendingBackground
+	if len(p) != 1 || !strings.HasPrefix(p[0], "Agent: xxx") || !strings.HasSuffix(p[0], "…") || len([]rune(p[0])) != len("Agent: ")+81 {
+		t.Fatalf("pending = %q", p)
+	}
+}

@@ -1,0 +1,292 @@
+package delegate
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Da1mon/claude-delegate/internal/hc"
+	"github.com/Da1mon/claude-delegate/internal/registry"
+	"github.com/Da1mon/claude-delegate/internal/transcript"
+)
+
+// appendRecords appends transcript records to the worker's transcript.
+func appendRecords(t *testing.T, e env, w registry.Worker, recs ...map[string]any) {
+	t.Helper()
+	path := filepath.Join(e.claude, "projects", transcript.ProjectSlug(w.ProjectDir), w.SessionID+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	enc := json.NewEncoder(f)
+	for _, r := range recs {
+		if err := enc.Encode(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func prompt(text string) map[string]any {
+	return map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": text}}
+}
+
+func reply(id, text string, cacheRead int64) map[string]any {
+	return map[string]any{"type": "assistant", "message": map[string]any{"id": id, "role": "assistant",
+		"content": []any{map[string]any{"type": "text", "text": text}},
+		"usage":   map[string]any{"input_tokens": 10, "cache_read_input_tokens": cacheRead, "output_tokens": 5}}}
+}
+
+var turnEnd = map[string]any{"type": "system", "subtype": "turn_duration", "durationMs": 100}
+
+func TestContextTokensAndLimit(t *testing.T) {
+	f := &fakeAPI{}
+	e := newEnv(t, f)
+	w := seed(t, e, "w")
+	f.onSend = func(f *fakeAPI) { f.term.Status = hc.Status{State: "done"} }
+	e.svc.cfg.ContextWarn, e.svc.cfg.ContextLimit = 1000, 5000
+	ctx := context.Background()
+
+	// A small context: no note, and list and results report it.
+	appendRecords(t, e, w, prompt("first"), reply("m1", "ok", 490), turnEnd)
+	sr, err := e.svc.Send(ctx, "w", "second", false)
+	if err != nil || sr.ContextTokens != 500 || sr.Note != "" {
+		t.Fatalf("send = %+v, %v", sr, err)
+	}
+	appendRecords(t, e, w, prompt("second"), reply("m2", "done", 1990), turnEnd)
+	ws, _ := e.svc.List(ctx)
+	if len(ws) != 1 || ws[0].ContextTokens != 2000 {
+		t.Fatalf("list = %+v", ws)
+	}
+	f.term.Status = hc.Status{State: "done"}
+	wr, err := e.svc.Wait(ctx, "w", time.Second, 0)
+	if err != nil || wr.Result == nil || wr.Result.ContextTokens != 2000 {
+		t.Fatalf("wait = %+v, %v", wr, err)
+	}
+
+	// Past the warning: sent, with a note.
+	f.term.Status = hc.Status{State: "idle"}
+	sr, err = e.svc.Send(ctx, "w", "third", false)
+	if err != nil || !strings.Contains(sr.Note, "2k tokens") {
+		t.Fatalf("send past the warning = %+v, %v", sr, err)
+	}
+
+	// Past the limit: refused unless forced.
+	appendRecords(t, e, w, prompt("third"), reply("m3", "done", 5990), turnEnd)
+	f.term.Status = hc.Status{State: "idle"}
+	var de *Error
+	_, err = e.svc.Send(ctx, "w", "fourth", false)
+	if CodeOf(err) != CodeContextFull || !strings.Contains(err.Error(), "6k") {
+		t.Fatalf("send past the limit: %v", err)
+	}
+	if ok := asError(err, &de); !ok || !strings.Contains(de.Hint, "force") {
+		t.Fatalf("hint: %+v", de)
+	}
+	if sr, err := e.svc.Send(ctx, "w", "fourth", true); err != nil || sr.TaskID != 3 {
+		t.Fatalf("forced send = %+v, %v", sr, err)
+	}
+	// 0 turns the limit off.
+	e.svc.cfg.ContextLimit = 0
+	f.term.Status = hc.Status{State: "idle"}
+	if _, err := e.svc.Send(ctx, "w", "fifth", false); err != nil {
+		t.Fatalf("no limit: %v", err)
+	}
+}
+
+func asError(err error, de **Error) bool { return errors.As(err, de) }
+
+func TestEnvTokens(t *testing.T) {
+	t.Setenv("DELEGATE_CONTEXT_WARN", "150k")
+	t.Setenv("DELEGATE_CONTEXT_LIMIT", "0")
+	t.Setenv("DELEGATE_EFFORT", "high")
+	t.Setenv("DELEGATE_WORKER_GUIDANCE", "0")
+	c := DefaultConfig()
+	if c.ContextWarn != 150_000 || c.ContextLimit != 0 || c.Effort != "high" || c.Guidance {
+		t.Fatalf("config = %+v", c)
+	}
+	t.Setenv("DELEGATE_CONTEXT_WARN", "lots")
+	if c := DefaultConfig(); c.ContextWarn != 200_000 {
+		t.Fatalf("a bad value keeps the default: %d", c.ContextWarn)
+	}
+}
+
+func TestWaitInterimThenFinal(t *testing.T) {
+	f := &fakeAPI{}
+	e := newEnv(t, f)
+	w := seed(t, e, "w")
+	f.onSend = func(f *fakeAPI) { f.term.Status = hc.Status{State: "done"} }
+	ctx := context.Background()
+	if _, err := e.svc.Send(ctx, "w", "build it", false); err != nil {
+		t.Fatal(err)
+	}
+	appendRecords(t, e, w, prompt("build it"),
+		map[string]any{"type": "assistant", "message": map[string]any{"id": "m1", "role": "assistant", "content": []any{
+			map[string]any{"type": "tool_use", "id": "toolu_b", "name": "Bash",
+				"input": map[string]any{"command": "make all", "description": "Build everything", "run_in_background": true}}}}},
+		map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "toolu_b", "content": "Command running in background with ID: b1"}}},
+			"toolUseResult": map[string]any{"backgroundTaskId": "b1"}},
+		reply("m2", "Started the build; I will report when it ends.", 100), turnEnd)
+
+	// First wait: done, but interim, with what still runs.
+	wr, err := e.svc.Wait(ctx, "w", time.Second, 0)
+	if err != nil || wr.Status != StatusDone || wr.Result == nil || !wr.Result.Interim ||
+		strings.Join(wr.Result.BackgroundPending, ",") != "Bash: Build everything" || !strings.Contains(wr.Hint, "Interim") {
+		t.Fatalf("first wait = %+v, %v", wr, err)
+	}
+	if got, _ := e.store.Get("w"); !got.Tasks[0].InterimSeen {
+		t.Fatal("the interim answer is not recorded as seen")
+	}
+	// Second wait: the worker is idle while the build runs: hold, then
+	// timeout with a hint.
+	f.term.Status = hc.Status{State: "idle"}
+	wr, err = e.svc.Wait(ctx, "w", 50*time.Millisecond, 0)
+	if err != nil || wr.Status != StatusTimeout || !strings.Contains(wr.Hint, "background work") {
+		t.Fatalf("holding wait = %+v, %v", wr, err)
+	}
+	// The build ends: the notification, then the final report.
+	appendRecords(t, e, w,
+		map[string]any{"type": "user", "message": map[string]any{"role": "user",
+			"content": "<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>"}},
+		reply("m3", "Build passed: 0 errors.", 150), turnEnd)
+	wr, err = e.svc.Wait(ctx, "w", time.Second, 0)
+	if err != nil || wr.Status != StatusDone || wr.Result == nil || wr.Result.Interim || wr.Result.Answer != "Build passed: 0 errors." {
+		t.Fatalf("final wait = %+v, %v", wr, err)
+	}
+}
+
+func TestWaitStalledRecoversWhenTheAnswerArrives(t *testing.T) {
+	f := &fakeAPI{}
+	e := newEnv(t, f)
+	w := seed(t, e, "w")
+	e.svc.cfg.StallGrace = 2 * time.Second
+	f.onSend = func(f *fakeAPI) { f.term.Status = hc.Status{State: "done"} }
+	ctx := context.Background()
+	if _, err := e.svc.Send(ctx, "w", "slow flush", false); err != nil {
+		t.Fatal(err)
+	}
+	// The turn reaches the transcript a little after the core says done.
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		appendRecords(t, e, w, prompt("slow flush"), reply("m1", "flushed", 10), turnEnd)
+	}()
+	wr, err := e.svc.Wait(ctx, "w", 5*time.Second, 0)
+	if err != nil || wr.Status != StatusDone || wr.Result == nil || wr.Result.Answer != "flushed" {
+		t.Fatalf("wait = %+v, %v", wr, err)
+	}
+}
+
+func TestStartEffortProfileAndGuidance(t *testing.T) {
+	e := newEnv(t, startupAPI(readyScreen))
+	ctx := context.Background()
+	wi, err := e.svc.Start(ctx, StartParams{ProjectDir: e.proj, Effort: "high", Profile: ProfileReadOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wi.Effort != "high" || wi.Profile != ProfileReadOnly {
+		t.Fatalf("worker = %+v", wi)
+	}
+	argv := e.api.runParams.Argv
+	joined := strings.Join(argv, " ")
+	if !strings.Contains(joined, "--effort high") {
+		t.Errorf("argv lacks --effort: %q", joined)
+	}
+	var settings map[string]any
+	var appended string
+	for i, a := range argv {
+		if a == "--settings" {
+			if err := json.Unmarshal([]byte(argv[i+1]), &settings); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if a == "--append-system-prompt" {
+			appended = argv[i+1]
+		}
+	}
+	b, _ := json.Marshal(settings)
+	for _, want := range []string{`"Edit"`, `"Write"`, `"/opt/delegate/bin/delegate hook read-only"`, `"PreToolUse"`, `"Bash(git push *)"`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("read-only settings lack %s: %s", want, b)
+		}
+	}
+	if !strings.Contains(appended, "Read wide, print narrow") || !strings.Contains(appended, "read-only") {
+		t.Errorf("appended prompt = %q", appended)
+	}
+	w, _ := e.store.Get(wi.Worker)
+	if w.Effort != "high" || w.Profile != ProfileReadOnly || !w.AnsweredTrust || !w.AnsweredConsent {
+		t.Errorf("stored = %+v", w)
+	}
+	for _, p := range []StartParams{
+		{ProjectDir: e.proj, Name: "x1", Effort: "extreme"},
+		{ProjectDir: e.proj, Name: "x2", Profile: "admin"},
+	} {
+		if _, err := e.svc.Start(ctx, p); CodeOf(err) != CodeInvalidArgs {
+			t.Errorf("%+v: err = %v", p, err)
+		}
+	}
+}
+
+func TestDefaultProfileHasNoHookAndGuidanceCanBeOff(t *testing.T) {
+	e := newEnv(t, startupAPI(readyScreen))
+	e.svc.cfg.Guidance = false
+	if _, err := e.svc.Start(context.Background(), StartParams{ProjectDir: e.proj}); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(e.api.runParams.Argv, " ")
+	if strings.Contains(joined, "--append-system-prompt") || strings.Contains(joined, "--effort") || strings.Contains(joined, "hook read-only") {
+		t.Errorf("argv = %q", joined)
+	}
+	if _, err := ProfileSettingsJSON(ProfileReadOnly, ""); err == nil {
+		t.Error("read-only settings need the binary path")
+	}
+	if q := shellQuote("/Users/me/My Apps/delegate"); q != `'/Users/me/My Apps/delegate'` {
+		t.Errorf("quote = %s", q)
+	}
+}
+
+// A second delegate process (the wait command, a restarted server) must not
+// answer a startup dialog the first one already answered, even though the
+// dialog is still in the scrollback.
+func TestStartupDialogsAreAnsweredOnce(t *testing.T) {
+	f := &fakeAPI{screens: []string{trustScreen}}
+	f.onKeys = func(f *fakeAPI, _ []string) {
+		// The answered dialog stays in the scrollback; the session keeps loading.
+		f.screens, f.reads = []string{trustScreen + "\nLoading…\n"}, 0
+	}
+	e := newEnv(t, f)
+	e.svc.cfg.StartBudget = 30 * time.Millisecond
+	e.svc.cfg.StartupTimeout = time.Minute
+	wi, err := e.svc.Start(context.Background(), StartParams{ProjectDir: e.proj})
+	if err != nil || wi.Status != StatusStarting {
+		t.Fatalf("start = %+v, %v", wi, err)
+	}
+	if len(f.keys) != 1 {
+		t.Fatalf("keys = %v, want one answer", f.keys)
+	}
+	other := New(f, e.store, e.svc.cfg)
+	other.pause = time.Millisecond
+	if wr, err := other.Wait(context.Background(), wi.Worker, 30*time.Millisecond, 0); err != nil || wr.Status != StatusTimeout {
+		t.Fatalf("wait = %+v, %v", wr, err)
+	}
+	if len(f.keys) != 1 {
+		t.Fatalf("the second process answered again: %v", f.keys)
+	}
+}
+
+func TestDialogOptions(t *testing.T) {
+	opts := dialogOptions("Old\n❯ 1. Yes\n  2. No\nNew question\n  1. Alpha\n› 2. Beta  \n> 3. Gamma\n4.5 is not an option\n")
+	if len(opts) != 3 || opts[1] != "Alpha" || opts[2] != "Beta" || opts[3] != "Gamma" {
+		t.Fatalf("opts = %v", opts)
+	}
+	if kilo(1499) != "1k" || kilo(1500) != "2k" || kilo(0) != "0k" {
+		t.Error("kilo")
+	}
+}

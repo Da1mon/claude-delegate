@@ -51,11 +51,16 @@ func Path(claudeDir, projectDir, sessionID string) (string, error) {
 
 // Entry is the part of a transcript line that we read.
 type Entry struct {
-	Type    string          `json:"type"`
-	Subtype string          `json:"subtype"`
-	IsMeta  bool            `json:"isMeta"`
-	Summary bool            `json:"isCompactSummary"`
-	Message json.RawMessage `json:"message"`
+	Type    string `json:"type"`
+	Subtype string `json:"subtype"`
+	IsMeta  bool   `json:"isMeta"`
+	Summary bool   `json:"isCompactSummary"`
+	// Sidechain records belong to a subagent, not to the session itself.
+	Sidechain bool            `json:"isSidechain"`
+	Message   json.RawMessage `json:"message"`
+	// ToolUseResult is Claude Code's own record of a tool's result; for a
+	// command started in the background it names the background task.
+	ToolUseResult json.RawMessage `json:"toolUseResult"`
 	// system turn_duration
 	DurationMs int64 `json:"durationMs"`
 }
@@ -76,10 +81,13 @@ type Usage struct {
 }
 
 type block struct {
-	Type  string          `json:"type"`
-	Text  string          `json:"text"`
-	Name  string          `json:"name"`
-	Input json.RawMessage `json:"input"`
+	Type      string          `json:"type"`
+	ID        string          `json:"id"`
+	Text      string          `json:"text"`
+	Name      string          `json:"name"`
+	Input     json.RawMessage `json:"input"`
+	ToolUseID string          `json:"tool_use_id"`
+	Content   json.RawMessage `json:"content"`
 }
 
 // Turn is one task: a user prompt and everything up to the next prompt.
@@ -94,12 +102,34 @@ type Turn struct {
 	DurationMs int64
 	// Finished is true once a turn_duration record closed the turn.
 	Finished bool
+	// LastUsage is the usage of the turn's latest response of the session
+	// itself (not a subagent's): its input side is the session's context.
+	LastUsage Usage
+	// PendingBackground lists the background commands or agents the turn
+	// started that had not finished by the end of the transcript (no
+	// task-notification and no kill for them). A turn that ends with some
+	// pending ended early: its last message is not the final report.
+	PendingBackground []string
+
+	background []bgTask
 
 	// Claude Code writes one line per content block of a response, each with
 	// the same message id and a copy of the response's usage: count each id
 	// once, keeping its last (final) usage.
 	usageByID map[string]Usage
 	usageNoID Usage
+}
+
+// Context is the number of tokens the response read: what the session's
+// context held at that point.
+func (u Usage) Context() int64 {
+	return u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
+}
+
+// bgTask is one tool call that the turn started in the background.
+type bgTask struct {
+	toolUseID string
+	label     string
 }
 
 func (u *Usage) add(v Usage) {
@@ -138,9 +168,28 @@ func (t Turn) Merge(next Turn) Turn {
 		t.Answer = next.Answer
 	}
 	t.Usage.add(next.Usage)
+	if next.LastUsage.Context() > 0 {
+		t.LastUsage = next.LastUsage
+	}
+	t.PendingBackground = append(append([]string{}, t.PendingBackground...), next.PendingBackground...)
 	t.DurationMs += next.DurationMs
 	t.Finished = next.Finished
 	return t
+}
+
+// Interim reports whether the turn ended while work it started in the
+// background was still running.
+func (t Turn) Interim() bool { return len(t.PendingBackground) > 0 }
+
+// ContextTokens is the session's context size after its latest response:
+// the input side of the last response's usage. 0 when no response has usage.
+func ContextTokens(turns []Turn) int64 {
+	for i := len(turns) - 1; i >= 0; i-- {
+		if c := turns[i].LastUsage.Context(); c > 0 {
+			return c
+		}
+	}
+	return 0
 }
 
 // ReplCalls is how many Code Mode scripts (the REPL tool) ran in the turn.
@@ -161,6 +210,10 @@ func Parse(r io.Reader) ([]Turn, error) {
 	var turns []Turn
 	var cur *Turn
 	textSinceTool := []string{}
+	// Background work: which tool calls have finished (a task-notification
+	// or a kill), and which tool call each background task id belongs to.
+	finished := map[string]bool{}
+	taskTool := map[string]string{}
 
 	br := bufio.NewReaderSize(r, 1<<20)
 	for {
@@ -176,12 +229,21 @@ func Parse(r io.Reader) ([]Turn, error) {
 					}
 					cur = &Turn{Prompt: promptText(e), ToolCalls: map[string]int{}}
 					textSinceTool = textSinceTool[:0]
+				case e.Type == "user":
+					// After a task-notification the session answers anew:
+					// the answer is what it writes from there on.
+					if noteBackground(e, finished, taskTool) {
+						textSinceTool = textSinceTool[:0]
+					}
 				case cur == nil:
 				case e.Type == "assistant":
 					var m message
 					if json.Unmarshal(e.Message, &m) == nil {
 						if m.Usage != nil {
 							cur.addUsage(m.ID, *m.Usage)
+							if !e.Sidechain && m.Usage.Context() > 0 {
+								cur.LastUsage = *m.Usage
+							}
 						}
 						var blocks []block
 						if json.Unmarshal(m.Content, &blocks) == nil {
@@ -195,6 +257,14 @@ func Parse(r io.Reader) ([]Turn, error) {
 								case "tool_use":
 									cur.ToolCalls[b.Name]++
 									textSinceTool = textSinceTool[:0]
+									if e.Sidechain {
+										break
+									}
+									if label, ok := backgroundLaunch(b); ok {
+										cur.background = append(cur.background, bgTask{toolUseID: b.ID, label: label})
+									} else if id := killedTask(b); id != "" {
+										finished[firstNonEmpty(taskTool[id], id)] = true
+									}
 								}
 							}
 						}
@@ -216,7 +286,134 @@ func Parse(r io.Reader) ([]Turn, error) {
 		cur.Answer = strings.Join(textSinceTool, "\n\n")
 		turns = append(turns, *cur)
 	}
+	for i := range turns {
+		for _, b := range turns[i].background {
+			if !finished[b.toolUseID] {
+				turns[i].PendingBackground = append(turns[i].PendingBackground, b.label)
+			}
+		}
+	}
 	return turns, nil
+}
+
+// backgroundLaunch reports whether a tool call starts work in the
+// background (Bash, Agent and the like with run_in_background), and a short
+// label for it: its description, else its command.
+func backgroundLaunch(b block) (string, bool) {
+	var in struct {
+		Background  bool   `json:"run_in_background"`
+		Description string `json:"description"`
+		Command     string `json:"command"`
+		Prompt      string `json:"prompt"`
+	}
+	if b.ID == "" || json.Unmarshal(b.Input, &in) != nil || !in.Background {
+		return "", false
+	}
+	label := firstNonEmpty(in.Description, in.Command, in.Prompt, b.Name)
+	if r := []rune(strings.Join(strings.Fields(label), " ")); len(r) > 80 {
+		label = string(r[:80]) + "…"
+	} else {
+		label = string(r)
+	}
+	return b.Name + ": " + label, true
+}
+
+// killTools stop a background task by its id.
+var killTools = map[string]bool{"KillShell": true, "KillBash": true, "TaskStop": true}
+
+// killedTask returns the background task id a kill tool call names.
+func killedTask(b block) string {
+	if !killTools[b.Name] {
+		return ""
+	}
+	var in struct {
+		ShellID string `json:"shell_id"`
+		TaskID  string `json:"task_id"`
+		BashID  string `json:"bash_id"`
+	}
+	if json.Unmarshal(b.Input, &in) != nil {
+		return ""
+	}
+	return firstNonEmpty(in.TaskID, in.ShellID, in.BashID)
+}
+
+var (
+	notificationRe = regexp.MustCompile(`(?s)<task-notification>(.*?)</task-notification>`)
+	notifToolRe    = regexp.MustCompile(`<tool-use-id>\s*([^<\s]+)\s*</tool-use-id>`)
+	notifTaskRe    = regexp.MustCompile(`<task-id>\s*([^<\s]+)\s*</task-id>`)
+	notifStatusRe  = regexp.MustCompile(`<status>\s*([^<\s]+)\s*</status>`)
+	bgStartedRe    = regexp.MustCompile(`running in background with ID: ([A-Za-z0-9_-]+)`)
+)
+
+// noteBackground reads a user record for background work: the task id a
+// background start got (its tool result), and the task-notifications that
+// report a background task as ended. It reports whether the record holds a
+// task-notification.
+func noteBackground(e Entry, finished map[string]bool, taskTool map[string]string) bool {
+	var m message
+	if json.Unmarshal(e.Message, &m) != nil {
+		return false
+	}
+	var texts []string
+	var s string
+	if json.Unmarshal(m.Content, &s) == nil {
+		texts = append(texts, s)
+	} else {
+		var blocks []block
+		if json.Unmarshal(m.Content, &blocks) != nil {
+			return false
+		}
+		for _, b := range blocks {
+			switch b.Type {
+			case "text":
+				texts = append(texts, b.Text)
+			case "tool_result":
+				if id := backgroundTaskID(e.ToolUseResult, b.Content); id != "" && b.ToolUseID != "" {
+					taskTool[id] = b.ToolUseID
+				}
+			}
+		}
+	}
+	notified := false
+	for _, t := range texts {
+		for _, n := range notificationRe.FindAllStringSubmatch(t, -1) {
+			notified = true
+			if st := notifStatusRe.FindStringSubmatch(n[1]); st != nil && st[1] == "running" {
+				continue
+			}
+			if id := notifToolRe.FindStringSubmatch(n[1]); id != nil {
+				finished[id[1]] = true
+			}
+			if id := notifTaskRe.FindStringSubmatch(n[1]); id != nil {
+				finished[firstNonEmpty(taskTool[id[1]], id[1])] = true
+			}
+		}
+	}
+	return notified
+}
+
+// backgroundTaskID is the id of the background task a tool result reports
+// as started, from Claude Code's toolUseResult record or the result's text.
+func backgroundTaskID(toolUseResult, content json.RawMessage) string {
+	var r struct {
+		BackgroundTaskID string `json:"backgroundTaskId"`
+	}
+	if len(toolUseResult) > 0 && json.Unmarshal(toolUseResult, &r) == nil && r.BackgroundTaskID != "" {
+		return r.BackgroundTaskID
+	}
+	if m := bgStartedRe.FindSubmatch(content); m != nil {
+		return string(m[1])
+	}
+	return ""
+}
+
+func firstNonEmpty(a ...string) string {
+	for _, s := range a {
+		if s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 // ParseFile parses the transcript at path.
