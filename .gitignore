@@ -1,0 +1,17 @@
+# build output
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+
+# local state and secrets
+.env
+.env.*
+*.local.json
+.claude/settings.local.json
+
+# editors / OS
+.DS_Store
+.idea/
+.vscode/

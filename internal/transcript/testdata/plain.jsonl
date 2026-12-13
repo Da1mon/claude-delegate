@@ -1,0 +1,5 @@
+{"type":"user","message":{"role":"user","content":"List files."}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"a.md"}]}}
+not json at all
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"One file: a.md."}]}}

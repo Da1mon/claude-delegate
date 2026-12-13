@@ -1,0 +1,20 @@
+{"type":"session-owner","sessionId":"s1"}
+{"type":"user","message":{"role":"user","content":"Find broken local links in markdown files."},"uuid":"u1"}
+{"type":"attachment","attachment":{"type":"prompt_snapshot"}}
+{"type":"tools-used","tools":["REPL"]}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"I'll scan the files with a script."}],"usage":{"input_tokens":10,"output_tokens":5}}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"REPL","input":{"code":"const f = await $`find . -name '*.md'`.text()"}}],"usage":{"input_tokens":12,"output_tokens":40,"cache_read_input_tokens":100}}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"(dispatched #1)"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"repl_a","name":"Bash","input":{"command":"find . -name '*.md'"}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"repl_a","type":"tool_result","content":""}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"repl_b","name":"Read","input":{"file_path":"/x/a.md"}}]}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"repl_b","type":"tool_result","content":""}]}}
+{"type":"user","isMeta":true,"message":{"role":"user","content":"<system-reminder>meta</system-reminder>"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"..."},{"type":"text","text":"- `a.md`: `missing.md` does not exist."}],"usage":{"input_tokens":20,"output_tokens":30}}}
+{"type":"system","subtype":"turn_duration","durationMs":7398}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Now count them."}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"There are 2 files."}],"usage":{"input_tokens":5,"output_tokens":7}}}
+{"type":"system","subtype":"turn_duration","durationMs":1200}
+{"type":"user","message":{"role":"user","content":"Find broken local links in markdown files."}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Still only missing.md."}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"torn
