@@ -133,6 +133,11 @@ func writeReport(dir string) error {
 		fmt.Fprintf(&b, "Model %v, workers %v, Claude Code %v, commit %v, seed %v, orchestrator prompt %v.\n\n",
 			meta["model"], meta["worker_model"], meta["claude_version"], meta["commit"], meta["seed"], meta["orch_system"])
 	}
+	builds := map[string]int{}
+	for _, r := range rs {
+		builds[r.Build]++
+	}
+	fmt.Fprintf(&b, "Builds (runs): %v.\n\n", builds)
 	fmt.Fprintf(&b, "Arms:\n")
 	for _, a := range arms {
 		fmt.Fprintf(&b, "- **%s**: %s\n", a, bench.Arms[a].Desc)
@@ -208,6 +213,9 @@ func writeReport(dir string) error {
 	var probs []string
 	for _, r := range rs {
 		var p []string
+		if r.Blocked > 0 {
+			p = append(p, fmt.Sprintf("worker blocked %d times (respond calls: %d)", r.Blocked, r.MCPCalls["respond"]))
+		}
 		if r.Error != "" {
 			p = append(p, r.Error)
 		}
