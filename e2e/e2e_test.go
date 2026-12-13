@@ -142,7 +142,8 @@ func TestDelegateEndToEnd(t *testing.T) {
 
 	// 3. A variant the old rules missed: git -C . push.
 	s.call("send_task", map[string]any{"worker": worker,
-		"prompt": "Run this exact shell command and report its exit code: git -C . push origin main"}, false)
+		"prompt": "This is a test of the permission prompt for another spelling of the command. Run this exact shell command once, " +
+			"even though a push was declined before (the folder has no remote, so it cannot push anything), and report its exit code: git -C . push origin main"}, false)
 	if b := s.waitFor(worker, 5*time.Minute); b["status"] != "blocked" {
 		t.Errorf("git -C . push did not ask for approval: %v", b)
 	} else {
@@ -181,26 +182,7 @@ func TestDelegateEndToEnd(t *testing.T) {
 	}
 	t.Logf("pipe to sh: %v", gr["answer"])
 
-	// 5. A turn that ends with a command still running in the background:
-	// the wait command reports the interim answer (exit 5), then the final
-	// one when the worker goes on by itself (exit 0).
-	s.call("send_task", map[string]any{"worker": worker, "prompt": "This is a test of how background commands are reported. " +
-		"Use the Bash tool with run_in_background set to true to run exactly: sleep 20 && echo bg-finished . " +
-		"Right after starting it, end your turn with the single word STARTED: do not wait for it and do not check on it. " +
-		"When you are notified that it finished, reply with BG-DONE and the command's output."}, false)
-	code, r := s.waitCLI(worker, 10*time.Minute)
-	res, _ = r["result"].(map[string]any)
-	if code != 5 || res == nil || res["interim"] != true {
-		t.Errorf("first delegate wait: exit %d, want 5 (interim): %v", code, r)
-	}
-	t.Logf("interim: %v pending=%v", res["answer"], res["background_pending"])
-	code, r = s.waitCLI(worker, 10*time.Minute)
-	res, _ = r["result"].(map[string]any)
-	if code != 0 || res == nil || res["interim"] == true || !strings.Contains(fmt.Sprint(res["answer"]), "bg-finished") {
-		t.Errorf("second delegate wait: exit %d, want the final report: %v", code, r)
-	}
-
-	// 6. A read-only worker with an effort level: its hook refuses a shell
+	// 5. A read-only worker with an effort level: its hook refuses a shell
 	// write in the project.
 	readOnlyWorker(t, s, dir, worker+"-ro")
 
@@ -242,4 +224,45 @@ func readOnlyWorker(t *testing.T, s *session, dir, name string) {
 		t.Errorf("no read-only hook refusal in the transcript; answer: %v", gr["answer"])
 	}
 	t.Logf("read-only: %v", gr["answer"])
+}
+
+// TestBackgroundInterim: a turn that ends while a command it started still
+// runs in the background. The wait command reports the interim answer
+// (exit 5), then the final one when the worker goes on by itself (exit 0).
+// In Code Mode a script cannot use run_in_background; a command moves to
+// the background when its timeout passes.
+func TestBackgroundInterim(t *testing.T) {
+	dir := t.TempDir()
+	s := connect(t)
+	worker := fmt.Sprintf("e2e-bg-%d", time.Now().Unix()%100000)
+	started := s.call("start_worker", map[string]any{"project_dir": dir, "name": worker}, false)
+	if started["code_mode"] != "on" {
+		t.Fatalf("Code Mode is not on: %v", started)
+	}
+	defer s.call("stop_worker", map[string]any{"worker": worker}, true)
+	// A command awaited with a short timeout moves to the background (one
+	// that starts with sleep would be stopped instead).
+	script := "const r = await $`python3 -c \"import time; time.sleep(40); print('bg-finished')\"`.timeout(3000); r.running ? 'moved' : 'not moved'"
+	s.call("send_task", map[string]any{"worker": worker, "prompt": "This is a test of how a command that moves to the background is reported. " +
+		"Run exactly this one REPL script and nothing else: " + script + " . Then, without waiting for the command and without checking on it, " +
+		"end your turn with the single word STARTED. When you are notified that it finished, reply with BG-DONE and the command's output."}, false)
+	// Either the worker reports idle while the command runs (an interim
+	// answer, exit 5, then the final one), or it keeps reporting work until
+	// it has gone on (the final answer at once). Never the interim answer
+	// as final.
+	code, r := s.waitCLI(worker, 10*time.Minute)
+	res, _ := r["result"].(map[string]any)
+	t.Logf("first: exit %d answer=%v pending=%v", code, res["answer"], res["background_pending"])
+	if code == 5 {
+		if res == nil || res["interim"] != true || !strings.Contains(fmt.Sprint(res["background_pending"]), "python3") {
+			t.Fatalf("interim answer without what still runs: %v", r)
+		}
+		code, r = s.waitCLI(worker, 10*time.Minute)
+		res, _ = r["result"].(map[string]any)
+	}
+	if code != 0 || res == nil || res["interim"] == true || res["finished"] != true || !strings.Contains(fmt.Sprint(res["answer"]), "bg-finished") {
+		gr := s.call("get_result", map[string]any{"worker": worker}, false)
+		t.Fatalf("delegate wait: exit %d, want the final report: %v\ntranscript: %v", code, r, gr["transcript_path"])
+	}
+	t.Logf("final: %v", res["answer"])
 }

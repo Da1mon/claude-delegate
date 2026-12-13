@@ -186,6 +186,14 @@ func TestBackgroundWorkAndContext(t *testing.T) {
 	if got := ContextTokens(turns); got != 4+1550+10 {
 		t.Errorf("context = %d", got)
 	}
+	// Cut right after the notification: the continuation has not answered
+	// yet, so the turn is not finished and has no answer.
+	raw, _ := os.ReadFile("testdata/background.jsonl")
+	lines := strings.SplitAfter(string(raw), "\n")
+	cut, err := Parse(strings.NewReader(strings.Join(lines[:6], "")))
+	if err != nil || len(cut) != 1 || cut[0].Finished || cut[0].Answer != "" || cut[0].Interim() {
+		t.Fatalf("cut after the notification = %+v, %v", cut, err)
+	}
 	if ContextTokens(nil) != 0 {
 		t.Error("empty transcript has no context")
 	}
@@ -197,12 +205,17 @@ func TestBackgroundWorkAndContext(t *testing.T) {
 }
 
 func TestBackgroundTruncatedTranscript(t *testing.T) {
-	// Only the start is written so far: the command is still pending, and
-	// a label longer than 80 characters is cut.
+	// A start the result confirms is pending until it ends; one the result
+	// refuses (Code Mode: "run_in_background is not available in the async
+	// REPL") or that has no result yet is not. A label longer than 80
+	// characters is cut.
 	long := strings.Repeat("x", 120)
 	in := `{"type":"user","message":{"role":"user","content":"go"}}
 {"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a1","name":"Agent","input":{"prompt":"` + long + `","run_in_background":true}}]}}
-{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a2","name":"Bash","input":{"command":"ls","run_in_background":false}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a1","content":"Agent running in background with ID: ag1"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"repl_1","name":"Bash","input":{"command":"sleep 20","run_in_background":true}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"repl_1","is_error":true,"content":"Bash: run_in_background is not available in the async REPL. Await the command instead."}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a3","name":"Bash","input":{"command":"make","run_in_background":true}}]}}
 `
 	turns, err := Parse(strings.NewReader(in))
 	if err != nil {

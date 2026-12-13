@@ -945,61 +945,23 @@ func (s *Service) Respond(ctx context.Context, id, answer string, keys []string)
 				"key %q is not allowed", k)
 		}
 	}
-	var sent, option string
-	before := s.screen(ctx, w.Terminal, 0)
 	a := strings.TrimSpace(strings.ToLower(answer))
 	yes := a == "yes" || a == "y" || a == "да"
 	digit := len(a) == 1 && a[0] >= '1' && a[0] <= '9'
-	var pick []string
-	if len(keys) == 0 && (yes || digit) {
-		// Pick an option only on the dialog the orchestrator means: the
-		// screen must show it, and "yes" must be option 1 labelled Yes.
-		// The highlight is moved to it with the arrows and Enter confirms
-		// it, as a person would: a digit alone does not confirm in every
-		// Claude Code dialog.
-		screen := tail(before, 40)
-		d := dialogOptions(screen)
-		n := 1
-		if digit {
-			n = int(a[0] - '0')
-		}
-		label, ok := d.options[n]
-		problem := ""
-		switch {
-		case !ok && yes:
-			problem = "no option 1"
-		case !ok:
-			problem = fmt.Sprintf("no option %d", n)
-		case yes && !yesLabel.MatchString(label):
-			problem = "no option 1 labelled Yes"
-		case d.highlighted == 0:
-			problem = "no highlighted option"
-		}
-		if problem != "" {
-			return RespondResult{}, &Error{Code: CodeInvalidArgs,
-				Message: "the dialog on the worker's screen has " + problem,
-				Hint:    "Read the screen: answer with the number of the option you mean, no (Esc), or keys.",
-				Screen:  screen}
-		}
-		option = fmt.Sprintf("%d. %s", n, label)
-		for i := d.highlighted; i < n; i++ {
-			pick = append(pick, "down")
-		}
-		for i := d.highlighted; i > n; i-- {
-			pick = append(pick, "up")
-		}
-		pick = append(pick, "enter")
-	}
+	no := a == "no" || a == "n" || a == "нет"
 	switch {
 	case len(keys) > 0:
-		sent = "keys: " + strings.Join(keys, " ")
-		err = s.api.Keys(ctx, w.Terminal, keys)
-	case yes || digit:
-		sent = "keys: " + strings.Join(pick, " ")
-		err = s.api.Keys(ctx, w.Terminal, pick)
-	case a == "no" || a == "n" || a == "нет":
-		sent = "esc"
-		err = s.api.Keys(ctx, w.Terminal, []string{"esc"})
+		before := s.screen(ctx, w.Terminal, 0)
+		if err := s.api.Keys(ctx, w.Terminal, keys); err != nil {
+			return RespondResult{}, fromHC(err, id)
+		}
+		t, _, err := s.afterAnswer(ctx, w.Terminal, before)
+		if err != nil {
+			return RespondResult{}, fromHC(err, id)
+		}
+		return RespondResult{Worker: id, Sent: "keys: " + strings.Join(keys, " "), Status: statusOf(t)}, nil
+	case yes || digit || no:
+		return s.pickOption(ctx, w, a, yes, digit)
 	case a == "":
 		return RespondResult{}, errf(CodeInvalidArgs, "", "answer or keys is required")
 	case t.Status.Kind == "permission":
@@ -1007,35 +969,106 @@ func (s *Service) Respond(ctx context.Context, id, answer string, keys []string)
 		// pick an option such as "don't ask again".
 		return RespondResult{}, errf(CodeInvalidArgs, "Answer a permission prompt with yes, no or an option number.",
 			"free text cannot answer a permission prompt")
-	default:
-		sent = "text"
-		_, err = s.api.Send(ctx, w.Terminal, answer, callerID(id), true)
 	}
+	before := s.screen(ctx, w.Terminal, 0)
+	if _, err := s.api.Send(ctx, w.Terminal, answer, callerID(id), true); err != nil {
+		return RespondResult{}, fromHC(err, id)
+	}
+	t, _, err = s.afterAnswer(ctx, w.Terminal, before)
 	if err != nil {
 		return RespondResult{}, fromHC(err, id)
 	}
-	t, err = s.afterAnswer(ctx, w.Terminal, before)
-	if err != nil {
-		return RespondResult{}, fromHC(err, id)
+	return RespondResult{Worker: id, Sent: "text", Status: statusOf(t)}, nil
+}
+
+// answerTries is how often respond presses an answer that left the dialog
+// as it was: Claude Code ignores keys that arrive right after a permission
+// dialog appears, so the first press can be lost.
+var answerTries = 4
+
+// pickOption answers the dialog on screen: yes (option 1, which must read
+// Yes), a digit (that option, which must be on screen) or no (Esc). The
+// highlight is moved to the option with the arrows and Enter confirms it,
+// as a person would: a digit alone does not confirm Claude Code's dialogs.
+// A press that leaves the dialog unchanged is repeated, each time worked
+// out again from the screen.
+func (s *Service) pickOption(ctx context.Context, w registry.Worker, a string, yes, digit bool) (RespondResult, error) {
+	var sent, option string
+	var t hc.Terminal
+	for try := 1; ; try++ {
+		before := s.screen(ctx, w.Terminal, 0)
+		var press []string
+		if yes || digit {
+			screen := tail(before, 40)
+			d := dialogOptions(screen)
+			n := 1
+			if digit {
+				n = int(a[0] - '0')
+			}
+			label, ok := d.options[n]
+			problem := ""
+			switch {
+			case !ok && yes:
+				problem = "no option 1"
+			case !ok:
+				problem = fmt.Sprintf("no option %d", n)
+			case yes && !yesLabel.MatchString(label):
+				problem = "no option 1 labelled Yes"
+			case d.highlighted == 0:
+				problem = "no highlighted option"
+			}
+			if problem != "" {
+				return RespondResult{}, &Error{Code: CodeInvalidArgs,
+					Message: "the dialog on the worker's screen has " + problem,
+					Hint:    "Read the screen: answer with the number of the option you mean, no (Esc), or keys.",
+					Screen:  screen}
+			}
+			option = fmt.Sprintf("%d. %s", n, label)
+			for i := d.highlighted; i < n; i++ {
+				press = append(press, "down")
+			}
+			for i := d.highlighted; i > n; i-- {
+				press = append(press, "up")
+			}
+			press = append(press, "enter")
+			sent = "keys: " + strings.Join(press, " ")
+		} else {
+			press, sent = []string{"esc"}, "esc"
+		}
+		if err := s.api.Keys(ctx, w.Terminal, press); err != nil {
+			return RespondResult{}, fromHC(err, w.ID)
+		}
+		var changed bool
+		var err error
+		t, changed, err = s.afterAnswer(ctx, w.Terminal, before)
+		if err != nil {
+			return RespondResult{}, fromHC(err, w.ID)
+		}
+		if changed || statusOf(t) != StatusBlocked || try >= answerTries {
+			return RespondResult{Worker: w.ID, Sent: sent, Option: option, Status: statusOf(t)}, nil
+		}
 	}
-	return RespondResult{Worker: id, Sent: sent, Option: option, Status: statusOf(t)}, nil
 }
 
 // answerSettle bounds how long respond waits for the answered dialog to go.
-var answerSettle = 2 * time.Second
+var answerSettle = 1500 * time.Millisecond
 
 // afterAnswer waits briefly until the answered dialog is gone (the status
 // leaves blocked, or the screen changes), so that a wait right after
-// respond does not report the same question again.
-func (s *Service) afterAnswer(ctx context.Context, terminal, before string) (hc.Terminal, error) {
+// respond does not report the same question again. changed is false when
+// the worker is still blocked on the same screen.
+func (s *Service) afterAnswer(ctx context.Context, terminal, before string) (t hc.Terminal, changed bool, err error) {
 	deadline := time.Now().Add(answerSettle)
 	for {
-		t, err := s.api.Get(ctx, terminal)
-		if err != nil || statusOf(t) != StatusBlocked || time.Now().After(deadline) {
-			return t, err
+		t, err = s.api.Get(ctx, terminal)
+		if err != nil || statusOf(t) != StatusBlocked {
+			return t, true, err
 		}
 		if s.screen(ctx, terminal, 0) != before {
-			return t, nil
+			return t, true, nil
+		}
+		if time.Now().After(deadline) {
+			return t, false, nil
 		}
 		sleepUntil(ctx, 100*time.Millisecond, deadline)
 	}

@@ -54,12 +54,41 @@ func TestTools(t *testing.T) {
 		t.Fatalf("tools = %s", got)
 	}
 	for _, tool := range res.Tools {
-		if tool.Name == "start_worker" {
-			b, _ := json.Marshal(tool.InputSchema)
-			if !strings.Contains(string(b), `"required":["project_dir"]`) {
-				t.Errorf("start_worker schema = %s", b)
+		b, _ := json.Marshal(tool.InputSchema)
+		switch tool.Name {
+		case "start_worker":
+			for _, want := range []string{`"required":["project_dir"]`, `"effort"`, `"profile"`} {
+				if !strings.Contains(string(b), want) {
+					t.Errorf("start_worker schema lacks %s: %s", want, b)
+				}
+			}
+		case "send_task":
+			if !strings.Contains(string(b), `"force"`) {
+				t.Errorf("send_task schema = %s", b)
+			}
+		case "wait":
+			if !strings.Contains(tool.Description, " wait --worker <name>") || !strings.Contains(tool.Description, "stalled") {
+				t.Errorf("wait description = %s", tool.Description)
 			}
 		}
+	}
+	init := cs.InitializeResult()
+	for _, want := range []string{"read_only", "context_tokens", "interim", "stalled", "run_in_background"} {
+		if !strings.Contains(init.Instructions, want) {
+			t.Errorf("instructions lack %q", want)
+		}
+	}
+}
+
+func TestQuote(t *testing.T) {
+	if q := quote("/Users/me/My Apps/delegate"); q != `'/Users/me/My Apps/delegate'` {
+		t.Errorf("quote = %s", q)
+	}
+	if q := quote("/usr/local/bin/delegate"); q != "/usr/local/bin/delegate" {
+		t.Errorf("quote = %s", q)
+	}
+	if !strings.Contains(waitCommand(""), "`delegate wait --worker <name>`") {
+		t.Error(waitCommand(""))
 	}
 }
 

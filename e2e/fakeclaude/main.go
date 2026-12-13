@@ -11,7 +11,8 @@
 //     mentions "git push", and shows a menu without Yes (blocked,
 //     kind=question) when it mentions "pick one". As in Claude Code, option
 //     1 starts highlighted, the arrows move the highlight, Enter confirms
-//     it and Esc declines; a digit alone does nothing. A declined prompt
+//     it and Esc declines; a digit alone does nothing, and keys in the
+//     first 0.7 s of a dialog are ignored. A declined prompt
 //     ends the turn with Claude Code's interrupt note and no answer;
 //   - ends its turn with a background command still running when the prompt
 //     mentions "in the background" (an interim answer), then goes on when
@@ -250,15 +251,26 @@ func (f *fake) task(prompt string) error {
 	return f.writeTurn(prompt, answer, time.Since(start))
 }
 
+// inputGuard is how long a new dialog ignores keys, as Claude Code's
+// permission dialogs do, so that typing does not answer them by accident.
+const inputGuard = 700 * time.Millisecond
+
 // choose runs a menu of n options: option 1 starts highlighted, up and down
 // move the highlight, Enter returns it, Esc returns 0. Other keys, digits
-// included, do nothing.
+// included, do nothing, and so does every key in the first inputGuard.
 func (f *fake) choose(n int) (int, error) {
 	h := 1
+	shown := time.Now()
 	for {
 		c, err := f.in.ReadByte()
 		if err != nil {
 			return 0, err
+		}
+		if time.Since(shown) < inputGuard {
+			for f.in.Buffered() > 0 { // the rest of the key, too
+				_, _ = f.in.ReadByte()
+			}
+			continue
 		}
 		switch c {
 		case '\r', '\n':

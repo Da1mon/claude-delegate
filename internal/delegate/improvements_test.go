@@ -328,3 +328,31 @@ func TestWaitAfterDeclinedPrompt(t *testing.T) {
 		t.Fatalf("next result = %+v, %v", r, err)
 	}
 }
+
+// Claude Code ignores keys that arrive right after a permission dialog
+// appears: an answer that leaves the dialog as it was is pressed again.
+func TestRespondRepeatsALostPress(t *testing.T) {
+	f := &fakeAPI{screens: []string{permissionScreen}}
+	presses := 0
+	f.onKeys = func(f *fakeAPI, _ []string) {
+		presses++
+		if presses == 2 { // the first press was lost
+			f.term.Status = hc.Status{State: "working"}
+		}
+	}
+	e := newEnv(t, f)
+	seed(t, e, "w")
+	f.term.Status = hc.Status{State: "blocked", Kind: "permission"}
+	answerTries = 4
+	defer func() { answerTries = 1 }()
+	r, err := e.svc.Respond(context.Background(), "w", "yes", nil)
+	if err != nil || presses != 2 || r.Status != StatusWorking || r.Sent != "keys: enter" {
+		t.Fatalf("respond = %+v, %v, presses %d", r, err, presses)
+	}
+	// A press that never takes stops after answerTries.
+	f.term.Status = hc.Status{State: "blocked", Kind: "permission"}
+	presses = 10
+	if r, err := e.svc.Respond(context.Background(), "w", "no", nil); err != nil || presses != 14 || r.Status != StatusBlocked {
+		t.Fatalf("respond = %+v, %v, presses %d", r, err, presses)
+	}
+}

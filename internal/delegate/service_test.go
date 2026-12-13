@@ -168,6 +168,7 @@ func newEnv(t *testing.T, api *fakeAPI) env {
 	svc.poll = 5 * time.Millisecond
 	settleTime = 50 * time.Millisecond
 	answerSettle = 20 * time.Millisecond
+	answerTries = 1
 	return env{svc: svc, api: api, store: store, claude: cfg.ClaudeDir, proj: proj}
 }
 
