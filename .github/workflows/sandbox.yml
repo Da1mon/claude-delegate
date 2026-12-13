@@ -6,7 +6,7 @@ name: sandbox
 # No API key or Claude login is needed: the fake never calls a model.
 on:
   push:
-    branches: [staging, claude/project-thread-u6h172] # TEMP: remove the thread branch before merging
+    branches: [staging]
   workflow_dispatch:
 
 permissions:
