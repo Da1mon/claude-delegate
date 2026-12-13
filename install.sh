@@ -8,6 +8,7 @@
 #   --dry-run        download and verify, check prerequisites, show the config diff; change nothing
 #   --yes            apply the config changes without asking (needed when there is no terminal)
 #   --version vX.Y.Z install that release instead of the latest
+#   --prerelease     install the newest release, pre-releases included (test builds)
 #   --no-code-mode   do not turn on Code Mode in ~/.claude/settings.json
 #   --uninstall      remove delegate from Claude Desktop's config and delete the binary
 #
@@ -19,15 +20,16 @@ REPO=Da1mon/claude-delegate
 INSTALL_DIR=${DELEGATE_INSTALL_DIR:-$HOME/.local/bin}
 DEST=$INSTALL_DIR/delegate
 
-DRY=0 YES=0 VERSION="" UNINSTALL=0 SETUP_FLAGS=""
+DRY=0 YES=0 VERSION="" PRE=0 UNINSTALL=0 SETUP_FLAGS=""
 while [ $# -gt 0 ]; do
   case $1 in
     --dry-run) DRY=1 ;;
     --yes|-y) YES=1 ;;
     --version) VERSION=${2:?--version needs a tag, e.g. v0.2.0}; shift ;;
+    --prerelease) PRE=1 ;;
     --no-code-mode) SETUP_FLAGS="$SETUP_FLAGS --no-code-mode" ;;
     --uninstall) UNINSTALL=1 ;;
-    -h|--help) sed -n '2,17p' "$0" 2>/dev/null || true; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0" 2>/dev/null || true; exit 0 ;;
     *) echo "unknown flag: $1" >&2; exit 2 ;;
   esac
   shift
@@ -75,30 +77,29 @@ say "Platform: $os/$arch"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
+fetch() { # url file
+  if command -v curl >/dev/null 2>&1; then curl -fsSL -o "$2" "$1"; else wget -q -O "$2" "$1"; fi
+}
+
+if [ "$PRE" = 1 ] && [ -z "$VERSION" ]; then
+  fetch "https://api.github.com/repos/$REPO/releases?per_page=1" "$TMP/releases.json" ||
+    die "could not list releases"
+  VERSION=$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$TMP/releases.json" | head -n 1)
+  [ -n "$VERSION" ] || die "no releases found"
+fi
+
 download() {
   if [ -n "${DELEGATE_RELEASE_URL:-}" ]; then # a mirror, or file:// for testing
-    curl -fsSL -o "$TMP/$ASSET" "$DELEGATE_RELEASE_URL/$ASSET" && curl -fsSL -o "$TMP/checksums.txt" "$DELEGATE_RELEASE_URL/checksums.txt"
-    return
-  fi
-  # gh works for private repos too; plain https needs a public repo.
-  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    if gh release download ${VERSION:+"$VERSION"} -R "$REPO" -p "$ASSET" -p checksums.txt -D "$TMP" 2>/dev/null; then
-      return 0
-    fi
-  fi
-  if [ -n "$VERSION" ]; then
+    base=$DELEGATE_RELEASE_URL
+  elif [ -n "$VERSION" ]; then
     base="https://github.com/$REPO/releases/download/$VERSION"
   else
     base="https://github.com/$REPO/releases/latest/download"
   fi
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL -o "$TMP/$ASSET" "$base/$ASSET" && curl -fsSL -o "$TMP/checksums.txt" "$base/checksums.txt"
-  else
-    wget -q -O "$TMP/$ASSET" "$base/$ASSET" && wget -q -O "$TMP/checksums.txt" "$base/checksums.txt"
-  fi
+  fetch "$base/$ASSET" "$TMP/$ASSET" && fetch "$base/checksums.txt" "$TMP/checksums.txt"
 }
 say "Downloading $ASSET ${VERSION:-(latest release)} from github.com/$REPO"
-download || die "download failed. If the repository is private, install and log in to the GitHub CLI (gh auth login) and run again."
+download || die "download failed: check your connection and that the release exists (https://github.com/$REPO/releases)"
 
 want=$(awk -v f="$ASSET" '$2 == f {print $1}' "$TMP/checksums.txt")
 [ -n "$want" ] || die "$ASSET is not listed in checksums.txt"

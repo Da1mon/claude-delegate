@@ -25,7 +25,7 @@ The chat tab of Claude Desktop cannot run commands on your computer, so use the 
 
 What the installer does:
 
-1. Detects your OS and CPU and downloads the matching archive from the [latest release](https://github.com/Da1mon/claude-delegate/releases/latest), with `gh` when it is logged in, otherwise over plain HTTPS. It checks the archive against `checksums.txt`.
+1. Detects your OS and CPU and downloads the matching archive from the [latest release](https://github.com/Da1mon/claude-delegate/releases/latest) over plain HTTPS and checks it against `checksums.txt`. It needs only what the OS already has (`curl` or `wget`, `tar`, `shasum`; PowerShell on Windows), no GitHub CLI or Go.
 2. Installs the binary to `~/.local/bin/delegate` (`%LOCALAPPDATA%\Programs\claude-delegate\delegate.exe` on Windows).
 3. Runs `delegate setup`. Setup checks the prerequisites, shows a diff of every config file it will change, asks for confirmation (or takes `--yes`), and copies each file to `~/.claude/backups/<file>.<time>.bak` before writing it. It changes two things:
    - adds `"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}` to `~/.claude/settings.json` (skip with `--no-code-mode`);
@@ -56,7 +56,7 @@ On first use, the worker answers two Claude Code questions by itself: whether to
 Needs Go 1.27+ (and golangci-lint 2.x for `make lint`).
 
 ```bash
-gh repo clone Da1mon/claude-delegate
+git clone https://github.com/Da1mon/claude-delegate.git
 cd claude-delegate
 ./scripts/install.sh            # build, install to ~/.local/bin, run delegate setup
 ```
@@ -174,7 +174,18 @@ make e2e     # a real worker in Herdr Core; uses your subscription quota (~20 s)
 
 The e2e test creates a temp folder with markdown files and starts a worker through `bin/delegate` over MCP. It checks that every broken link is found and nothing extra, that the transcript has `REPL` calls, that `git push` stops for confirmation and `respond` unblocks it, and then stops the worker.
 
-Releases: push a tag `vX.Y.Z` and the `release` workflow builds darwin/linux/windows × amd64/arm64 archives with `checksums.txt` and publishes them. Tags with a `-` (like `v0.2.0-rc.1`) become pre-releases.
+Releases: push a tag `vX.Y.Z` and the `release` workflow builds darwin/linux/windows × amd64/arm64 archives with `checksums.txt` and publishes them. Tags with a `-` (like `v0.2.0-rc.1`) become pre-releases: `releases/latest` skips them, so normal installs don't pick them up.
+
+### Testing a release before main
+
+Changes land on the `staging` branch first. Tag a pre-release there and install it with the staging installer:
+
+```bash
+git checkout staging && git tag v0.2.0-rc.1 && git push origin v0.2.0-rc.1
+curl -fsSL https://raw.githubusercontent.com/Da1mon/claude-delegate/staging/install.sh | sh -s -- --prerelease
+```
+
+`--prerelease` takes the newest release, pre-releases included; `--version v0.2.0-rc.1` takes an exact one. When it works, merge `staging` into `main` and tag `vX.Y.Z` there.
 
 ## Uninstall
 

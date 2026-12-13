@@ -3,7 +3,7 @@
 #   irm https://raw.githubusercontent.com/Da1mon/claude-delegate/main/install.ps1 | iex
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Da1mon/claude-delegate/main/install.ps1))) -DryRun
 #
-# Parameters: -DryRun, -Yes, -Version vX.Y.Z, -NoCodeMode, -Uninstall (same as install.sh).
+# Parameters: -DryRun, -Yes, -Version vX.Y.Z, -Prerelease, -NoCodeMode, -Uninstall (same as install.sh).
 # The binary goes to %LOCALAPPDATA%\Programs\claude-delegate\delegate.exe.
 # Every config file is backed up to %USERPROFILE%\.claude\backups\ before it changes.
 # Windows support is experimental: Claude Code's Code Mode and Herdr Core on Windows are untested here.
@@ -11,6 +11,7 @@ param(
   [switch]$DryRun,
   [switch]$Yes,
   [string]$Version = "",
+  [switch]$Prerelease,
   [switch]$NoCodeMode,
   [switch]$Uninstall
 )
@@ -41,26 +42,18 @@ Write-Host "Platform: windows/$arch"
 $Tmp = Join-Path ([IO.Path]::GetTempPath()) ("delegate-" + [guid]::NewGuid())
 New-Item -ItemType Directory $Tmp | Out-Null
 try {
-  $downloaded = $false
-  if ((Get-Command gh -ErrorAction SilentlyContinue)) {
-    gh auth status *> $null
-    if ($LASTEXITCODE -eq 0) {
-      $ghArgs = @("release", "download")
-      if ($Version) { $ghArgs += $Version }
-      $ghArgs += @("-R", $Repo, "-p", $Asset, "-p", "checksums.txt", "-D", $Tmp)
-      gh @ghArgs 2>$null
-      $downloaded = ($LASTEXITCODE -eq 0)
-    }
+  if ($Prerelease -and -not $Version) {
+    $rel = Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$Repo/releases?per_page=1"
+    $Version = @($rel)[0].tag_name
+    if (-not $Version) { throw "no releases found" }
   }
-  if (-not $downloaded) {
-    $base = if ($Version) { "https://github.com/$Repo/releases/download/$Version" } else { "https://github.com/$Repo/releases/latest/download" }
-    Write-Host "Downloading $Asset from $base"
-    try {
-      Invoke-WebRequest -UseBasicParsing "$base/$Asset" -OutFile (Join-Path $Tmp $Asset)
-      Invoke-WebRequest -UseBasicParsing "$base/checksums.txt" -OutFile (Join-Path $Tmp "checksums.txt")
-    } catch {
-      throw "download failed. If the repository is private, install and log in to the GitHub CLI (gh auth login) and run again."
-    }
+  $base = if ($Version) { "https://github.com/$Repo/releases/download/$Version" } else { "https://github.com/$Repo/releases/latest/download" }
+  Write-Host "Downloading $Asset from $base"
+  try {
+    Invoke-WebRequest -UseBasicParsing "$base/$Asset" -OutFile (Join-Path $Tmp $Asset)
+    Invoke-WebRequest -UseBasicParsing "$base/checksums.txt" -OutFile (Join-Path $Tmp "checksums.txt")
+  } catch {
+    throw "download failed: check your connection and that the release exists (https://github.com/$Repo/releases)"
   }
 
   $line = Get-Content (Join-Path $Tmp "checksums.txt") | Where-Object { ($_ -split '\s+')[1] -eq $Asset }

@@ -26,7 +26,7 @@ Install the delegate MCP server for Claude Desktop from https://github.com/Da1mo
 
 Что делает установщик:
 
-1. Определяет ОС и процессор и скачивает подходящий архив из [последнего релиза](https://github.com/Da1mon/claude-delegate/releases/latest): через `gh`, если он залогинен, иначе по обычному HTTPS. Сверяет архив с `checksums.txt`.
+1. Определяет ОС и процессор и скачивает подходящий архив из [последнего релиза](https://github.com/Da1mon/claude-delegate/releases/latest) по обычному HTTPS и сверяет его с `checksums.txt`. Нужно только то, что уже есть в системе (`curl` или `wget`, `tar`, `shasum`; на Windows PowerShell): ни GitHub CLI, ни Go не требуются.
 2. Кладёт бинарник в `~/.local/bin/delegate` (на Windows в `%LOCALAPPDATA%\Programs\claude-delegate\delegate.exe`).
 3. Запускает `delegate setup`. Он проверяет требования, показывает diff каждого конфига, который изменит, спрашивает подтверждение (или принимает `--yes`) и перед записью копирует файл в `~/.claude/backups/<файл>.<время>.bak`. Меняется две вещи:
    - в `~/.claude/settings.json` добавляется `"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}` (пропустить: `--no-code-mode`);
@@ -57,7 +57,7 @@ curl -fsSL https://raw.githubusercontent.com/Da1mon/claude-delegate/main/install
 Нужен Go 1.27+ (и golangci-lint 2.x для `make lint`).
 
 ```bash
-gh repo clone Da1mon/claude-delegate
+git clone https://github.com/Da1mon/claude-delegate.git
 cd claude-delegate
 ./scripts/install.sh            # собрать, положить в ~/.local/bin, запустить delegate setup
 ```
@@ -175,7 +175,18 @@ make e2e     # настоящий воркер в Herdr Core; тратит ли�
 
 E2E-тест создаёт временную папку с markdown-файлами и запускает воркер через `bin/delegate` по MCP. Он проверяет, что найдены все битые ссылки и не найдено лишних, что в транскрипте есть вызовы `REPL`, что `git push` останавливается на подтверждение и `respond` снимает блокировку, а затем останавливает воркер.
 
-Релизы: пушите тег `vX.Y.Z`, и workflow `release` соберёт архивы darwin/linux/windows × amd64/arm64 с `checksums.txt` и опубликует их. Теги с `-` (например, `v0.2.0-rc.1`) становятся пре-релизами.
+Релизы: пушите тег `vX.Y.Z`, и workflow `release` соберёт архивы darwin/linux/windows × amd64/arm64 с `checksums.txt` и опубликует их. Теги с `-` (например, `v0.2.0-rc.1`) становятся пре-релизами: `releases/latest` их пропускает, поэтому обычная установка их не возьмёт.
+
+### Проверка релиза до main
+
+Изменения сначала попадают в ветку `staging`. Там ставится тег пре-релиза, и он устанавливается установщиком из staging:
+
+```bash
+git checkout staging && git tag v0.2.0-rc.1 && git push origin v0.2.0-rc.1
+curl -fsSL https://raw.githubusercontent.com/Da1mon/claude-delegate/staging/install.sh | sh -s -- --prerelease
+```
+
+`--prerelease` берёт самый новый релиз, включая пре-релизы; `--version v0.2.0-rc.1` берёт конкретный. Когда всё работает, `staging` вливается в `main`, и там ставится тег `vX.Y.Z`.
 
 ## Удаление
 
