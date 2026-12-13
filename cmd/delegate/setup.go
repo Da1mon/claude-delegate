@@ -126,13 +126,14 @@ func cmdUninstall(args []string) int {
 
 func cmdDoctor(args []string) int {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	binary := fs.String("binary", selfPath(), "the delegate Claude Desktop should start")
 	_ = fs.Parse(args)
 	env, err := setup.HostEnv()
 	if err != nil {
 		return fail(err)
 	}
 	fmt.Println("delegate", version)
-	if !setup.PrintChecks(os.Stdout, setup.Doctor(context.Background(), env, selfPath())) {
+	if !setup.PrintChecks(os.Stdout, setup.Doctor(context.Background(), env, *binary)) {
 		return 1
 	}
 	return 0

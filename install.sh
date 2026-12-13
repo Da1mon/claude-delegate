@@ -123,7 +123,7 @@ if [ "$DRY" = 1 ]; then
   # shellcheck disable=SC2086
   "$NEW" setup --dry-run --binary "$DEST" $SETUP_FLAGS
   say ""
-  "$NEW" doctor || true
+  "$NEW" doctor --binary "$DEST" || true
   exit 0
 fi
 

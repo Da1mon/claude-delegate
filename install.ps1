@@ -73,7 +73,7 @@ try {
   if ($DryRun) {
     Write-Host "`nDry run: would install the binary to $Dest"
     & $New setup --dry-run --binary $Dest @setupFlags
-    & $New doctor
+    & $New doctor --binary $Dest
     exit 0
   }
 
