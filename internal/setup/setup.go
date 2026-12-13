@@ -46,6 +46,56 @@ func (e Env) ClaudeDir() string {
 // SettingsPath is Claude Code's user settings.json.
 func (e Env) SettingsPath() string { return filepath.Join(e.ClaudeDir(), "settings.json") }
 
+// StateDir is delegate's state folder: $DELEGATE_STATE_DIR, else
+// $XDG_STATE_HOME/claude-delegate, else ~/.local/state/claude-delegate.
+func (e Env) StateDir() string {
+	if d := e.Getenv("DELEGATE_STATE_DIR"); d != "" {
+		return d
+	}
+	if d := e.Getenv("XDG_STATE_HOME"); d != "" {
+		return filepath.Join(d, "claude-delegate")
+	}
+	return filepath.Join(e.Home, ".local", "state", "claude-delegate")
+}
+
+// installRecord says what setup added, so uninstall removes only that.
+type installRecord struct {
+	AddedCodeMode bool `json:"added_code_mode"`
+}
+
+func (e Env) recordPath() string { return filepath.Join(e.StateDir(), "install.json") }
+
+// RecordInstall notes the applied changes: whether setup itself turned Code
+// Mode on in settings.json.
+func RecordInstall(e Env, applied []Change) error {
+	rec := e.readRecord()
+	for _, c := range applied {
+		if c.Path == e.SettingsPath() {
+			rec.AddedCodeMode = true
+		}
+	}
+	b, err := marshal(rec)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(e.recordPath(), append(b, '\n'))
+}
+
+func (e Env) readRecord() installRecord {
+	var rec installRecord
+	if b, err := os.ReadFile(e.recordPath()); err == nil {
+		_ = json.Unmarshal(b, &rec)
+	}
+	return rec
+}
+
+// AddedCodeMode reports whether setup turned Code Mode on (rather than the
+// user before installing).
+func (e Env) AddedCodeMode() bool { return e.readRecord().AddedCodeMode }
+
+// ForgetInstall removes the install record.
+func (e Env) ForgetInstall() { _ = os.Remove(e.recordPath()) }
+
 // BackupDir is where every file is copied before it is changed.
 func (e Env) BackupDir() string { return filepath.Join(e.ClaudeDir(), "backups") }
 
@@ -123,8 +173,9 @@ func PlanInstall(e Env, o Options) ([]Change, error) {
 }
 
 // PlanUninstall returns the changes that remove delegate, and Code Mode
-// unless keepCodeMode.
-func PlanUninstall(e Env, keepCodeMode bool) ([]Change, error) {
+// when removeCodeMode.
+func PlanUninstall(e Env, removeCodeMode bool) ([]Change, error) {
+	keepCodeMode := !removeCodeMode
 	var out []Change
 	c, err := plan(e.DesktopConfigPath(), "mcpServers", ServerName, nil,
 		"remove the delegate MCP server from Claude Desktop")

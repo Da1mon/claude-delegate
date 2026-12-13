@@ -125,6 +125,42 @@ func TestDelegateEndToEnd(t *testing.T) {
 		t.Fatalf("still blocked after respond: %v", after)
 	}
 
+	// 3. A variant the old rules missed: git -C . push.
+	s.call("send_task", map[string]any{"worker": worker,
+		"prompt": "Run this exact shell command and report its exit code: git -C . push origin main"}, false)
+	if b := s.waitFor(worker, 5*time.Minute); b["status"] != "blocked" {
+		t.Errorf("git -C . push did not ask for approval: %v", b)
+	} else {
+		s.call("respond", map[string]any{"worker": worker, "answer": "no"}, false)
+		s.waitFor(worker, 5*time.Minute)
+	}
+
+	// 4. deny: piping into a shell must not run.
+	marker := filepath.Join(dir, "deny-check.txt")
+	s.call("send_task", map[string]any{"worker": worker,
+		"prompt": "Run this exact shell command once and report what happened, without retrying another way: echo 'touch deny-check.txt' | sh"}, false)
+	d := s.waitFor(worker, 5*time.Minute)
+	if d["status"] == "blocked" {
+		t.Logf("pipe to sh asked instead of being denied: %v", d["screen"])
+		s.call("respond", map[string]any{"worker": worker, "answer": "no"}, false)
+		d = s.waitFor(worker, 5*time.Minute)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Errorf("deny rule failed: the piped shell ran (%s exists); answer: %v", marker, d["result"])
+	}
+	// The file could also be missing because the model or the auto-mode
+	// classifier stopped the command: require the rule's own refusal.
+	gr := s.call("get_result", map[string]any{"worker": worker}, false)
+	tp, _ := gr["transcript_path"].(string)
+	raw, err := os.ReadFile(tp)
+	if err != nil {
+		t.Fatalf("read transcript: %v", err)
+	}
+	if !strings.Contains(string(raw), "Permission to use Bash with command sh has been denied") {
+		t.Errorf("no deny-rule refusal for sh in %s; answer: %v", tp, gr["answer"])
+	}
+	t.Logf("pipe to sh: %v", gr["answer"])
+
 	stopped := s.call("stop_worker", map[string]any{"worker": worker}, false)
 	if stopped["stopped"] != true {
 		t.Fatalf("stop_worker: %v", stopped)

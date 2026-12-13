@@ -26,7 +26,7 @@ Install the delegate MCP server for Claude Desktop from https://github.com/Da1mo
 
 Что делает установщик:
 
-1. Определяет ОС и процессор и скачивает подходящий архив из [последнего релиза](https://github.com/Da1mon/claude-delegate/releases/latest) по обычному HTTPS и сверяет его с `checksums.txt`. Нужно только то, что уже есть в системе (`curl` или `wget`, `tar`, `shasum`; на Windows PowerShell): ни GitHub CLI, ни Go не требуются.
+1. Определяет ОС и процессор и скачивает подходящий архив из [последнего релиза](https://github.com/Da1mon/claude-delegate/releases/latest) по обычному HTTPS и сверяет его с `checksums.txt` (это защита от битой загрузки; у каждого релиза есть ещё аттестация сборки: `gh attestation verify <архив> -R Da1mon/claude-delegate`). Нужно только то, что уже есть в системе (`curl` или `wget`, `tar`, `shasum`; на Windows PowerShell): ни GitHub CLI, ни Go не требуются.
 2. Кладёт бинарник в `~/.local/bin/delegate` (на Windows в `%LOCALAPPDATA%\Programs\claude-delegate\delegate.exe`).
 3. Запускает `delegate setup`. Он проверяет требования, показывает diff каждого конфига, который изменит, спрашивает подтверждение (или принимает `--yes`) и перед записью копирует файл в `~/.claude/backups/<файл>.<время>.bak`. Меняется две вещи:
    - в `~/.claude/settings.json` добавляется `"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}` (пропустить: `--no-code-mode`);
@@ -92,11 +92,11 @@ Herdr Core: постоянные терминалы, по одному на пр
 | Инструмент | Аргументы | Ответ |
 |---|---|---|
 | `list_workers` | — | `workers[]`: `worker`, `project_dir`, `status`, `code_mode`, `model`, `session_id`, `last_task_id` |
-| `start_worker` | `project_dir` (абсолютный), `name?`, `model?` (по умолчанию `claude-opus-5-5`), `permission_mode?` (по умолчанию `auto`) | handle `worker`, `status: idle`, `code_mode: on` |
-| `send_task` | `worker`, `prompt` | `task_id`, `status: working` |
-| `wait` | `worker`, `timeout_s?` (1–50, по умолчанию 45), `max_chars?` | `status`: `done` (с `result`), `blocked` (с `question` и `screen`), `timeout`, `error`, `dead`, `idle` (задача не стартовала) |
-| `get_result` | `worker`, `task_id?`, `max_chars?` (8000) | `answer`, `truncated`, `finished`, `code_mode_used`, `repl_calls`, `tool_calls`, `tools`, `output_tokens`, `duration_ms`, `transcript_path` |
-| `respond` | `worker`, `answer` (`yes`, `no`, номер варианта или текст) или `keys` | что отправлено и новый `status` |
+| `start_worker` | `project_dir` (абсолютный), `name?`, `model?` (по умолчанию `claude-opus-5-5`), `permission_mode?` (по умолчанию `auto`, ещё `acceptEdits`, `default`, `plan`; `bypassPermissions` и `dontAsk` отклоняются) | handle `worker`, `status: idle`, `code_mode: on`; через 40 с `status: starting`, и запуск заканчивает `wait` |
+| `send_task` | `worker`, `prompt` (к промпту, который начинается с `/`, `!` или `#`, добавляется `Task: `, чтобы Claude Code не принял его за команду) | `task_id`, `status: working` |
+| `wait` | `worker`, `timeout_s?` (1–50, по умолчанию 45), `max_chars?` | `status`: `done` (с `result`), `blocked` (с `question` и `screen`), `timeout`, `error`, `dead`, `idle` (готов и задач нет, или задача не стартовала) |
+| `get_result` | `worker`, `task_id?`, `max_chars?` (8000) | `answer`, `truncated`, `finished`, `code_mode_used`, `repl_calls`, `tool_calls`, `tools`, `output_tokens`, `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` (каждый ответ модели считается один раз), `duration_ms`, `transcript_path` |
+| `respond` | `worker`, `answer` (`yes`, `no`, номер варианта или текст для вопроса) или `keys` (`enter`, `esc`, стрелки, `tab`, `space`, `1`–`9`, `y`, `n`) | что отправлено и новый `status`; работает только в статусе `blocked`, на запрос разрешения текстом ответить нельзя; во время запуска работают и `keys`, например для вопроса о доверии папке при `DELEGATE_TRUST_FOLDER=0` |
 | `stop_worker` | `worker` | `stopped`, `session_id`, команда `resume` для ручного продолжения |
 
 Ошибки приходят как результат с `isError` и JSON `{code, message, hint, screen?}`. Тексты ошибок и подсказок на английском, их читает модель.
@@ -119,10 +119,18 @@ Herdr Core: постоянные терминалы, по одному на пр
 
 Воркеры запускаются в auto-режиме. Через `--settings` им передаются правила из [`internal/delegate/worker-settings.json`](internal/delegate/worker-settings.json), и эти правила действуют только на воркеров, а не на ваши обычные сессии:
 
-- **ask** (спросить): `git push`, `rm -rf`, `rm -fr`, `rm -r`, `sudo`. Воркер переходит в `blocked`, Desktop спрашивает вас и отвечает через `respond`.
-- **deny** (запретить): `curl … | sh/bash/zsh`, `wget … | sh/bash/zsh`.
+- **ask** (спросить): `git push` (и `git -C <папка> push`), `git reset --hard`, `git clean`, `git branch -D`, рекурсивный `rm` (`rm -r`, `rm -R`, `rm -rf`, `rm -fr`, в том числе с флагами после пути или как `/bin/rm`), `find … -delete`, `sudo`. Обычный `rm -f файл` решает auto mode воркера, чтобы воркер не останавливался на каждом временном файле.
+- **deny** (запретить): голая оболочка, читающая ввод (`sh`, `bash`, `zsh`, в том числе с `-` или `-s`). Claude Code проверяет каждую часть конвейера отдельно, поэтому именно это правило останавливает `curl … | sh`.
 
-В e2e-тесте проверено, что Claude Code показывает «Rule Bash(git push *) from command line arguments overrides auto mode» и ждёт ответа.
+E2E-тест запускает настоящий воркер с Code Mode и проверяет, что `git push` и `git -C . push` останавливаются на подтверждение, а `echo 'touch x' | sh` запрещается и ничего не создаёт.
+
+**Кто отвечает воркеру в статусе `blocked`.** Его видит и решает чат-оркестратор в Claude Desktop. По инструкции он может сам одобрить действие, которое не выходит за папку проекта воркера и обратимо в ней (удалить сборку или временную папку внутри проекта). Всё необратимое или за пределами папки (`git push`, `git reset --hard`, `git clean`, удаление вне папки, `sudo`) он обязан нести вам. Учтите:
+
+- Оркестратор тоже модель. Текст, подброшенный в файл, на веб-страницу или в вывод инструмента, может уговорить его одобрить больше, чем одобрили бы вы. Инструкция велит игнорировать такой текст, но гарантии это не даёт.
+- В Claude Desktop нет auto mode: отдельного классификатора, который проверял бы решения чата, нет, решает сам чат. Классификатор auto mode работает только внутри воркера (Claude Code).
+- Если за компьютером никого нет (ночные прогоны), воркер, которому нужно ваше решение, так и останется в `blocked`, пока вы не ответите.
+
+Эти правила страхуют от случайностей, но не являются защитой. В документации Claude Code сказано, что правило Bash покрывает обычное написание команды и обходится другим написанием, а в auto mode классификатор оценивает скрипт Code Mode целиком. Запускайте воркеров только в папках, которым доверяете; ограничить их можно через `DELEGATE_ALLOWED_ROOTS`.
 
 ### Настройки через переменные окружения
 
@@ -133,8 +141,10 @@ Herdr Core: постоянные терминалы, по одному на пр
 | `DELEGATE_MODEL` | модель по умолчанию (`claude-opus-5-5`) |
 | `DELEGATE_PERMISSION_MODE` | режим по умолчанию (`auto`) |
 | `DELEGATE_HC_BIN` | путь к `hc`, если он не в `~/.local/bin` и не в PATH |
-| `DELEGATE_CLAUDE_BIN` | команда claude (по умолчанию `claude` из PATH Herdr Core) |
-| `DELEGATE_STATE_DIR` | папка реестра воркеров |
+| `DELEGATE_CLAUDE_BIN` | команда claude. По умолчанию delegate ищет её сам: в своём PATH, затем в `~/.local/bin`, `~/.claude/local`, `~/.npm-global/bin`, `~/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin` и, наконец, через ваш login shell |
+| `DELEGATE_TRUST_FOLDER` | `0`, чтобы воркер сам не отвечал «да» на вопрос Claude Code «доверять ли папке»; тогда `start_worker` остановится на нём, и решите вы |
+| `DELEGATE_ALLOWED_ROOTS` | папки (через `:`, на Windows через `;`), внутри которых должен быть `project_dir`; пусто — любая папка |
+| `DELEGATE_STATE_DIR` | папка реестра воркеров (в нём открытым текстом хранятся последние 50 промптов каждого воркера) и записи об установке |
 | `CLAUDE_CONFIG_DIR` | папка Claude Code, если она не `~/.claude` |
 
 ## Почему так, а не иначе
@@ -161,6 +171,9 @@ Herdr Core: постоянные терминалы, по одному на пр
 - Ответ на подтверждения (`respond: yes` нажимает «1», `no` нажимает Esc) рассчитан на текущие диалоги Claude Code.
 - Сессии с Code Mode продолжаются только с включённым Code Mode. Если переменную убрать, Claude Code переводит такую сессию на обычные инструменты.
 - Пока работает только локальная машина: удалённые машины Herdr (`--on`) не поддерживаются.
+- Если Herdr Core перезапустится, воркеры не восстанавливаются (иначе они потеряли бы правила разрешений): они получают статус `dead`, и их нужно запустить заново.
+- Code Mode не включается при некоторых настройках: `apiKeyHelper`, шлюз или прокси, изменённая телеметрия, Bedrock или Vertex и ещё несколько из [документации Code Mode](https://code.claude.com/docs/en/code-mode). `delegate doctor` предупреждает о тех, что есть в `settings.json`; `start_worker` тогда вернёт `code_mode_unavailable`.
+- Если у аккаунта нет auto mode, Claude Code стартует в обычном режиме, и воркер будет спрашивать разрешение почти на каждое действие.
 - MCP-клиент может не передать модели поле `instructions`. На этот случай главные правила продублированы в описаниях инструментов.
 - Бинарники не нотаризованы. `curl` не ставит на macOS флаг карантина, поэтому установщик работает; архив, скачанный в браузере, может потребовать `xattr -d com.apple.quarantine delegate`.
 
@@ -201,7 +214,7 @@ curl -fsSL https://raw.githubusercontent.com/Da1mon/claude-delegate/main/install
 
 На Windows: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Da1mon/claude-delegate/main/install.ps1))) -Uninstall`.
 
-Удаление показывает diff, делает резервные копии и удаляет реестр воркеров. Воркеры, которые ещё работают в Herdr, не трогаются: остановите их через `stop_worker` или `hc kill`. Можно вернуть и прежние файлы целиком из `~/.claude/backups/`. После удаления перезапустите Claude Desktop.
+Удаление показывает diff, делает резервные копии и удаляет реестр воркеров. `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` убирается, только если его добавил `delegate setup` (`--remove-code-mode` уберёт его в любом случае). Воркеры, которые ещё работают в Herdr, не трогаются: остановите их через `stop_worker` или `hc kill`. Можно вернуть и прежние файлы целиком из `~/.claude/backups/`. После удаления перезапустите Claude Desktop.
 
 ## Лицензия
 

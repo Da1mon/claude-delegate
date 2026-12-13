@@ -21,6 +21,7 @@ func TestFindClaudeFallsBackToLocalBin(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", "/usr/bin:/bin") // what Claude Desktop gives an MCP server
+	t.Setenv("SHELL", "")
 	if got := FindClaude(home); got != want {
 		t.Fatalf("FindClaude = %q, want %q", got, want)
 	}
@@ -42,7 +43,14 @@ func TestFindClaudePrefersPATH(t *testing.T) {
 }
 
 func TestFindClaudeBareNameWhenMissing(t *testing.T) {
+	if _, err := os.Stat("/opt/homebrew/bin/claude"); err == nil {
+		t.Skip("claude is installed with Homebrew here")
+	}
+	if _, err := os.Stat("/usr/local/bin/claude"); err == nil {
+		t.Skip("claude is installed in /usr/local/bin here")
+	}
 	t.Setenv("PATH", t.TempDir())
+	t.Setenv("SHELL", "")
 	if got := FindClaude(t.TempDir()); got != "claude" {
 		t.Fatalf("FindClaude = %q, want claude", got)
 	}

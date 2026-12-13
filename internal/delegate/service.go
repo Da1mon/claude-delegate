@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Da1mon/claude-delegate/internal/hc"
@@ -28,9 +29,25 @@ type Config struct {
 	ClaudeBin       string        // absolute path to claude when it can be found
 	Model           string        // default worker model
 	PermissionMode  string        // default worker permission mode
-	StartupTimeout  time.Duration // how long start_worker waits for a ready session
+	StartupTimeout  time.Duration // how long a session may take to become ready
+	StartBudget     time.Duration // how long one start_worker call waits before answering "starting"
 	TrustFolder     bool          // answer the folder-trust dialog for the given project dir
 	RequireCodeMode bool          // stop and fail when Code Mode does not come up
+	AllowedRoots    []string      // when set, project_dir must be inside one of these
+}
+
+// AllowedPermissionModes are the modes start_worker accepts. bypassPermissions
+// and dontAsk are left out on purpose: a prompt injected into the orchestrator
+// must not be able to start a worker that never asks.
+var AllowedPermissionModes = []string{"auto", "acceptEdits", "default", "plan"}
+
+func allowedMode(m string) bool {
+	for _, a := range AllowedPermissionModes {
+		if m == a {
+			return true
+		}
+	}
+	return false
 }
 
 // DefaultConfig returns the defaults, with overrides from the environment.
@@ -57,6 +74,17 @@ func DefaultConfig() Config {
 	if v := os.Getenv("DELEGATE_PERMISSION_MODE"); v != "" {
 		c.PermissionMode = v
 	}
+	if v := strings.ToLower(os.Getenv("DELEGATE_TRUST_FOLDER")); v == "0" || v == "false" || v == "no" {
+		c.TrustFolder = false
+	}
+	for _, r := range filepath.SplitList(os.Getenv("DELEGATE_ALLOWED_ROOTS")) {
+		if r = strings.TrimSpace(r); r != "" {
+			if real, err := filepath.EvalSymlinks(r); err == nil {
+				r = real
+			}
+			c.AllowedRoots = append(c.AllowedRoots, filepath.Clean(r))
+		}
+	}
 	return c
 }
 
@@ -75,9 +103,26 @@ func FindClaude(home string) string {
 	if runtime.GOOS == "windows" {
 		exe += ".exe"
 	}
+	var dirs []string
 	if home != "" {
-		p := filepath.Join(home, ".local", "bin", exe)
+		dirs = append(dirs, filepath.Join(home, ".local", "bin"), filepath.Join(home, ".claude", "local"),
+			filepath.Join(home, ".npm-global", "bin"), filepath.Join(home, ".bun", "bin"))
+	}
+	if runtime.GOOS != "windows" {
+		dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin")
+	}
+	for _, d := range dirs {
+		p := filepath.Join(d, exe)
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	// Last: the user's login shell knows their PATH (nvm, asdf, custom dirs).
+	if sh := os.Getenv("SHELL"); sh != "" && runtime.GOOS != "windows" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, sh, "-lc", "command -v claude").Output() //nolint:gosec // the user's own login shell
+		if p := strings.TrimSpace(string(out)); err == nil && filepath.IsAbs(p) {
 			return p
 		}
 	}
@@ -91,11 +136,17 @@ type Service struct {
 	cfg   Config
 	// pause is the short pause between screen checks during startup only.
 	pause time.Duration
+
+	mu       sync.Mutex
+	starting map[string]startup // by session id
 }
 
 // New returns a service.
 func New(api hc.API, store *registry.Store, cfg Config) *Service {
-	return &Service{api: api, store: store, cfg: cfg, pause: 700 * time.Millisecond}
+	if cfg.StartBudget <= 0 {
+		cfg.StartBudget = 40 * time.Second
+	}
+	return &Service{api: api, store: store, cfg: cfg, pause: 700 * time.Millisecond, starting: map[string]startup{}}
 }
 
 // Statuses reported to the orchestrator.
@@ -228,8 +279,17 @@ func (s *Service) Start(ctx context.Context, p StartParams) (WorkerInfo, error) 
 	if id == "" {
 		return WorkerInfo{}, errf(CodeInvalidArgs, "Use a-z, 0-9, - and _.", "invalid worker name %q", name)
 	}
+	if !s.dirAllowed(dir) {
+		return WorkerInfo{}, errf(CodeInvalidArgs,
+			"DELEGATE_ALLOWED_ROOTS limits workers to: "+strings.Join(s.cfg.AllowedRoots, ", ")+". Ask the user.",
+			"%s is outside the allowed folders", dir)
+	}
 	model := firstNonEmpty(p.Model, s.cfg.Model)
 	mode := firstNonEmpty(p.PermissionMode, s.cfg.PermissionMode)
+	if !allowedMode(mode) {
+		return WorkerInfo{}, errf(CodeInvalidArgs, "Use one of: "+strings.Join(AllowedPermissionModes, ", ")+".",
+			"permission_mode %q is not allowed", mode)
+	}
 
 	// An old handle with the same id: refuse if alive, forget if dead.
 	if old, err := s.store.Get(id); err == nil {
@@ -257,12 +317,15 @@ func (s *Service) Start(ctx context.Context, p StartParams) (WorkerInfo, error) 
 		"--settings", settings,
 	}
 	t, err := s.api.Run(ctx, hc.RunParams{
-		Argv:     argv,
-		Cwd:      dir,
-		Name:     terminalName(id),
-		Env:      map[string]string{"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"},
-		Labels:   map[string]string{"delegate": "worker", "delegate-worker": id},
-		Keep:     true,
+		Argv:   argv,
+		Cwd:    dir,
+		Name:   terminalName(id),
+		Env:    map[string]string{"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"},
+		Labels: map[string]string{"delegate": "worker", "delegate-worker": id},
+		// No Keep: Herdr would bring a lost terminal back with a resume
+		// command that has neither --settings nor --permission-mode, or as a
+		// plain shell. A lost worker is reported dead instead.
+		Keep:     false,
 		NoParent: true,
 		NoNotify: true,
 	})
@@ -277,10 +340,20 @@ func (s *Service) Start(ctx context.Context, p StartParams) (WorkerInfo, error) 
 		return WorkerInfo{}, err
 	}
 
-	codeMode, status, err := s.awaitReady(ctx, w)
+	codeMode, status, err := s.awaitReady(ctx, w, s.cfg.StartBudget)
+	if errors.Is(err, errStillStarting) {
+		wi := info(w, StatusStarting)
+		wi.Note = "Still starting: call wait until it reports idle, then send_task."
+		return wi, nil
+	}
 	if err != nil {
 		return WorkerInfo{}, err
 	}
+	return s.finishStart(ctx, w, codeMode, status)
+}
+
+// finishStart records how startup ended and enforces Code Mode.
+func (s *Service) finishStart(ctx context.Context, w registry.Worker, codeMode, status string) (WorkerInfo, error) {
 	w.CodeMode = codeMode
 	if err := s.save(w); err != nil {
 		return WorkerInfo{}, err
@@ -305,11 +378,31 @@ func (s *Service) Start(ctx context.Context, p StartParams) (WorkerInfo, error) 
 	return wi, nil
 }
 
+// errStillStarting means the session is not ready yet, but its startup
+// time is not over: the caller reports "starting" and wait finishes it.
+var errStillStarting = errors.New("still starting")
+
+// startup is what awaitReady has already done for a worker, kept between
+// calls (start_worker, then wait).
+type startup struct {
+	codeMode                       string
+	answeredTrust, answeredConsent bool
+}
+
 // awaitReady answers the startup dialogs and reads the Code Mode line.
-func (s *Service) awaitReady(ctx context.Context, w registry.Worker) (codeMode, status string, err error) {
-	deadline := time.Now().Add(s.cfg.StartupTimeout)
-	codeMode = "unknown"
-	answeredTrust, answeredConsent := false, false
+// It gives up after budget with errStillStarting, and after the worker's
+// whole startup time with startup_stuck.
+func (s *Service) awaitReady(ctx context.Context, w registry.Worker, budget time.Duration) (codeMode, status string, err error) {
+	deadline := w.CreatedAt.Add(s.cfg.StartupTimeout)
+	stop := time.Now().Add(budget)
+	st0 := s.startupState(w)
+	codeMode = st0.codeMode
+	answeredTrust, answeredConsent := st0.answeredTrust, st0.answeredConsent
+	defer func() {
+		s.mu.Lock()
+		s.starting[w.SessionID] = startup{codeMode, answeredTrust, answeredConsent}
+		s.mu.Unlock()
+	}()
 	for {
 		t, err := s.api.Get(ctx, w.Terminal)
 		if err != nil {
@@ -325,7 +418,8 @@ func (s *Service) awaitReady(ctx context.Context, w registry.Worker) (codeMode, 
 		case strings.Contains(screen, markTrust) && !answeredTrust:
 			if !s.cfg.TrustFolder {
 				return "", "", &Error{Code: CodeStartupStuck, Message: "Claude Code asks whether to trust the folder",
-					Hint: "Ask the user, then answer with respond, or run claude in this folder once by hand.", Screen: screen}
+					Hint: "Ask the user. To trust it: respond with keys [\"down\",\"enter\"], then call wait; " +
+						"otherwise stop_worker.", Screen: screen}
 			}
 			if err := s.api.Keys(ctx, w.Terminal, []string{"down", "enter"}); err != nil {
 				return "", "", fromHC(err, w.ID)
@@ -359,6 +453,9 @@ func (s *Service) awaitReady(ctx context.Context, w registry.Worker) (codeMode, 
 		if time.Now().After(deadline) {
 			return "", "", &Error{Code: CodeStartupStuck, Message: "the session did not become ready in time",
 				Hint: "Read the screen and answer with respond, or stop_worker.", Screen: screen}
+		}
+		if time.Now().After(stop) {
+			return codeMode, StatusStarting, errStillStarting
 		}
 		// The core holds this until the program reports a status, or the
 		// timeout passes; the pause keeps an idle-but-not-ready screen from
@@ -404,20 +501,31 @@ func (s *Service) Send(ctx context.Context, id, prompt string) (SendResult, erro
 	case StatusWorking:
 		return SendResult{}, errf(CodeWorkerBusy, "Wait for the current task with wait; do not resend it.", "worker %q is busy", id)
 	case StatusStarting:
-		return SendResult{}, errf(CodeWorkerBusy, "Try again in a few seconds.", "worker %q is not ready yet", id)
+		return SendResult{}, errf(CodeWorkerBusy, "Call wait until the worker is idle.", "worker %q is not ready yet", id)
 	}
+	if w.CodeMode == "unknown" {
+		return SendResult{}, errf(CodeWorkerBusy, "Still starting: call wait until it reports idle.", "worker %q is not ready yet", id)
+	}
+	prompt = safePrompt(prompt)
+	turnIndex := s.turnCount(w)
 	res, err := s.api.Send(ctx, w.Terminal, prompt, callerID(id), false)
 	if err != nil {
 		return SendResult{}, fromHC(err, id)
 	}
-	task := registry.Task{ID: len(w.Tasks) + 1, Prompt: prompt, BaseTurn: res.Turn, SentAt: time.Now().UTC()}
+	task := registry.Task{ID: len(w.Tasks) + 1, Prompt: prompt, TurnIndex: turnIndex, SentAt: time.Now().UTC()}
 	if err := s.store.Update(func(m map[string]registry.Worker) error {
 		cur, ok := m[id]
 		if !ok {
 			return fmt.Errorf("%w: %q", registry.ErrNotFound, id)
 		}
-		task.ID = len(cur.Tasks) + 1
+		task.ID = 1
+		if n := len(cur.Tasks); n > 0 {
+			task.ID = cur.Tasks[n-1].ID + 1
+		}
 		cur.Tasks = append(cur.Tasks, task)
+		if len(cur.Tasks) > maxTasks { // keep the registry small: old prompts are not needed
+			cur.Tasks = cur.Tasks[len(cur.Tasks)-maxTasks:]
+		}
 		m[id] = cur
 		return nil
 	}); err != nil {
@@ -461,6 +569,31 @@ func (s *Service) Wait(ctx context.Context, id string, timeout time.Duration, ma
 		return WaitResult{}, err
 	}
 	start := time.Now()
+	if w.CodeMode == "unknown" { // start_worker answered "starting": finish the startup here
+		codeMode, status, err := s.awaitReady(ctx, w, timeout)
+		out := WaitResult{Worker: id, Elapsed: time.Since(start).Round(100 * time.Millisecond).String()}
+		if errors.Is(err, errStillStarting) {
+			out.Status, out.Hint = StatusTimeout, "Still starting: call wait again."
+			return out, nil
+		}
+		if err != nil {
+			return WaitResult{}, err
+		}
+		if _, err := s.finishStart(ctx, w, codeMode, status); err != nil {
+			return WaitResult{}, err
+		}
+		out.Status, out.Hint = StatusIdle, "Ready: send_task."
+		return out, nil
+	}
+	if _, ok := w.LastTask(); !ok { // nothing to wait for
+		t, err := s.api.Get(ctx, w.Terminal)
+		if err != nil {
+			return WaitResult{}, fromHC(err, id)
+		}
+		if st := statusOf(t); st == StatusIdle || st == StatusDone {
+			return WaitResult{Worker: id, Status: StatusIdle, Elapsed: "0s", Hint: "No task was sent yet: send_task."}, nil
+		}
+	}
 	wr, err := s.api.Wait(ctx, w.Terminal, callerID(id), timeout)
 	if err != nil {
 		return WaitResult{}, fromHC(err, id)
@@ -485,7 +618,7 @@ func (s *Service) Wait(ctx context.Context, id string, timeout time.Duration, ma
 		out.Status = StatusBlocked
 		out.Question = strings.TrimSpace(strings.Join(nonEmpty(t.Status.Kind, t.Status.Msg), ": "))
 		out.Screen = tail(s.screen(ctx, w.Terminal, 0), 30)
-		out.Hint = "The worker asks for permission or input. Show the user the question and the command, and call respond (yes, no, an option number or text) only after the user decides."
+		out.Hint = "The worker asks for permission or input. You may approve an action confined to the project folder; for anything irreversible or outside it (push, reset --hard, clean, sudo, deletes outside the folder) ask the user, then call respond (yes, no, an option number or text)."
 	case st == StatusError:
 		out.Status = StatusError
 		out.Screen = tail(s.screen(ctx, w.Terminal, 0), 30)
@@ -544,6 +677,9 @@ type Result struct {
 	ToolCalls      int            `json:"tool_calls"`
 	Tools          map[string]int `json:"tools,omitempty"`
 	OutputTokens   int64          `json:"output_tokens"`
+	InputTokens    int64          `json:"input_tokens"`
+	CacheCreation  int64          `json:"cache_creation_input_tokens"`
+	CacheRead      int64          `json:"cache_read_input_tokens"`
 	DurationMs     int64          `json:"duration_ms,omitempty"`
 	TranscriptPath string         `json:"transcript_path"`
 }
@@ -585,7 +721,7 @@ func (s *Service) Result(_ context.Context, id string, taskID, maxChars int) (Re
 	if err != nil {
 		return Result{}, err
 	}
-	turn, ok := transcript.FindTurn(turns, task.Prompt, occurrence)
+	turn, ok := findTaskTurn(turns, w.Tasks, task, occurrence)
 	if !ok {
 		return Result{}, errf(CodeTaskNotFound, "The task is not in the transcript yet; call wait first.",
 			"task %d is not in the transcript", taskID)
@@ -594,7 +730,8 @@ func (s *Service) Result(_ context.Context, id string, taskID, maxChars int) (Re
 	return Result{
 		TaskID: task.ID, Answer: ans, Truncated: cut, Finished: turn.Finished,
 		CodeModeUsed: turn.ReplCalls() > 0, ReplCalls: turn.ReplCalls(), ToolCalls: turn.TotalToolCalls(),
-		Tools: turn.ToolCalls, OutputTokens: turn.Usage.OutputTokens, DurationMs: turn.DurationMs,
+		Tools: turn.ToolCalls, OutputTokens: turn.Usage.OutputTokens,
+		InputTokens: turn.Usage.InputTokens, CacheCreation: turn.Usage.CacheCreationInputTokens, CacheRead: turn.Usage.CacheReadInputTokens, DurationMs: turn.DurationMs,
 		TranscriptPath: path,
 	}, nil
 }
@@ -621,9 +758,19 @@ func (s *Service) Respond(ctx context.Context, id, answer string, keys []string)
 	if st == StatusDead {
 		return RespondResult{}, errf(CodeWorkerDead, "", "worker %q's terminal has exited", id)
 	}
-	if len(keys) == 0 && st != StatusBlocked {
+	// During startup (code mode still unknown) a dialog may not report a
+	// status, e.g. the folder-trust question with DELEGATE_TRUST_FOLDER=0:
+	// keys are allowed then too.
+	starting := w.CodeMode == "unknown" && len(keys) > 0
+	if st != StatusBlocked && !starting {
 		return RespondResult{}, errf(CodeWorkerNotBlocked, "Use send_task for a new task.",
 			"worker %q is not waiting for an answer (status %s)", id, st)
+	}
+	for _, k := range keys {
+		if !allowedKey(k) {
+			return RespondResult{}, errf(CodeInvalidArgs, "Allowed keys: "+strings.Join(respondKeys, ", ")+".",
+				"key %q is not allowed", k)
+		}
 	}
 	var sent string
 	a := strings.TrimSpace(strings.ToLower(answer))
@@ -642,6 +789,11 @@ func (s *Service) Respond(ctx context.Context, id, answer string, keys []string)
 		err = s.api.Keys(ctx, w.Terminal, []string{a})
 	case a == "":
 		return RespondResult{}, errf(CodeInvalidArgs, "", "answer or keys is required")
+	case t.Status.Kind == "permission":
+		// A permission dialog is a menu, not a text field: typed text could
+		// pick an option such as "don't ask again".
+		return RespondResult{}, errf(CodeInvalidArgs, "Answer a permission prompt with yes, no or an option number.",
+			"free text cannot answer a permission prompt")
 	default:
 		sent = "text"
 		_, err = s.api.Send(ctx, w.Terminal, answer, callerID(id), true)
@@ -654,6 +806,20 @@ func (s *Service) Respond(ctx context.Context, id, answer string, keys []string)
 		return RespondResult{}, fromHC(err, id)
 	}
 	return RespondResult{Worker: id, Sent: sent, Status: statusOf(t)}, nil
+}
+
+// respondKeys are the keys respond may press: enough to move through a
+// dialog, nothing that interrupts the session or changes its mode.
+var respondKeys = []string{"enter", "esc", "up", "down", "left", "right", "tab", "space",
+	"1", "2", "3", "4", "5", "6", "7", "8", "9", "y", "n"}
+
+func allowedKey(k string) bool {
+	for _, a := range respondKeys {
+		if k == a {
+			return true
+		}
+	}
+	return false
 }
 
 // StopResult is stop_worker's answer.
@@ -688,6 +854,15 @@ func (s *Service) Stop(ctx context.Context, id string) (StopResult, error) {
 }
 
 // --- helpers
+
+func (s *Service) startupState(w registry.Worker) startup {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if st, ok := s.starting[w.SessionID]; ok {
+		return st
+	}
+	return startup{codeMode: "unknown"}
+}
 
 func (s *Service) worker(id string) (registry.Worker, error) {
 	w, err := s.store.Get(id)
@@ -735,6 +910,18 @@ func resolveDir(dir string) (string, error) {
 		return "", errf(CodeInvalidArgs, "", "%q is not a folder", dir)
 	}
 	return real, nil
+}
+
+func (s *Service) dirAllowed(dir string) bool {
+	if len(s.cfg.AllowedRoots) == 0 {
+		return true
+	}
+	for _, r := range s.cfg.AllowedRoots {
+		if rel, err := filepath.Rel(r, dir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 func firstNonEmpty(a ...string) string {
@@ -810,6 +997,74 @@ func truncate(s string, n int) (string, bool) {
 		return s, false
 	}
 	return string(r[:n]) + "\n…[truncated]", true
+}
+
+// maxTasks is how many tasks the registry keeps per worker.
+const maxTasks = 50
+
+// safePrompt keeps Claude Code from reading a prompt as a slash command
+// (/), a shell command (!) or a memory note (#): those start no turn, and !
+// would run outside the permission rules.
+func safePrompt(p string) string {
+	t := strings.TrimSpace(p)
+	if t != "" && strings.ContainsRune("/!#", rune(t[0])) {
+		return "Task: " + t
+	}
+	return p
+}
+
+// turnCount is how many turns the worker's transcript has now (0 when it has
+// none yet).
+func (s *Service) turnCount(w registry.Worker) int {
+	path, err := transcript.Path(s.cfg.ClaudeDir, w.ProjectDir, w.SessionID)
+	if err != nil {
+		return 0
+	}
+	turns, err := transcript.ParseFile(path)
+	if err != nil {
+		return 0
+	}
+	return len(turns)
+}
+
+// findTaskTurn finds the task's turn: the first matching prompt at or after
+// the position recorded at send time, else by occurrence. Turns that follow
+// an unfinished turn and match no task prompt are free-text answers given
+// with respond, and are merged into it.
+func findTaskTurn(turns []transcript.Turn, tasks []registry.Task, task registry.Task, occurrence int) (transcript.Turn, bool) {
+	i := -1
+	if task.Prompt != "" {
+		i = transcript.FindTurnFrom(turns, task.Prompt, task.TurnIndex)
+	}
+	if i < 0 { // older registries: the n-th occurrence of the prompt
+		seen := 0
+		for j := range turns {
+			if task.Prompt == "" || transcript.Normalize(turns[j].Prompt) == transcript.Normalize(task.Prompt) {
+				seen++
+				i = j
+				if seen == occurrence {
+					break
+				}
+			}
+		}
+		if i < 0 || (occurrence > 0 && seen != occurrence) {
+			return transcript.Turn{}, false
+		}
+	}
+	turn := turns[i]
+	for j := i + 1; j < len(turns) && !turn.Finished && !isTaskPrompt(tasks, turns[j].Prompt); j++ {
+		turn = turn.Merge(turns[j])
+	}
+	return turn, true
+}
+
+func isTaskPrompt(tasks []registry.Task, prompt string) bool {
+	for _, t := range tasks {
+		if transcript.Normalize(t.Prompt) == transcript.Normalize(prompt) {
+			return true
+		}
+	}
+	return false
 }
 
 func taskPrompt(tasks []registry.Task, id int) string {

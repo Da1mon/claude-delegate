@@ -119,3 +119,42 @@ func TestPath(t *testing.T) {
 		t.Fatalf("fallback Path = %q, %v", got, err)
 	}
 }
+
+func TestUsageCountsEachMessageOnce(t *testing.T) {
+	in := `{"type":"user","message":{"role":"user","content":"go"}}
+{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"thinking","thinking":"."}],"usage":{"input_tokens":10,"output_tokens":3,"cache_read_input_tokens":100}}}
+{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"a"}],"usage":{"input_tokens":10,"output_tokens":7,"cache_read_input_tokens":100}}}
+{"type":"assistant","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"b"}],"usage":{"input_tokens":5,"output_tokens":2}}}
+{"type":"system","subtype":"turn_duration","durationMs":5}
+`
+	turns, err := Parse(strings.NewReader(in))
+	if err != nil || len(turns) != 1 {
+		t.Fatal(err, len(turns))
+	}
+	u := turns[0].Usage
+	if u.OutputTokens != 9 || u.InputTokens != 15 || u.CacheReadInputTokens != 100 {
+		t.Fatalf("usage = %+v, want output 9 (7+2), input 15, cache read 100", u)
+	}
+}
+
+func TestMarkupPromptsAreNotTasks(t *testing.T) {
+	in := `{"type":"user","message":{"role":"user","content":"<div>fix the header</div>"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}
+{"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>"}}
+{"type":"user","message":{"role":"user","content":"<local-command-stdout></local-command-stdout>"}}
+`
+	turns, err := Parse(strings.NewReader(in))
+	if err != nil || len(turns) != 1 || turns[0].Prompt != "<div>fix the header</div>" || turns[0].Answer != "done" {
+		t.Fatalf("turns = %+v, %v", turns, err)
+	}
+}
+
+func TestPastedPromptIsATask(t *testing.T) {
+	in := `{"type":"user","message":{"role":"user","content":"<pasted_content id=\"p1\">\nfix the\nlong task</pasted_content>"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"ok"}]}}
+`
+	turns, err := Parse(strings.NewReader(in))
+	if err != nil || len(turns) != 1 || turns[0].Prompt != "fix the\nlong task" {
+		t.Fatalf("turns = %+v, %v", turns, err)
+	}
+}

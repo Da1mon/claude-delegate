@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -60,6 +61,7 @@ type Entry struct {
 }
 
 type message struct {
+	ID      string          `json:"id"`
 	Role    string          `json:"role"`
 	Content json.RawMessage `json:"content"`
 	Usage   *Usage          `json:"usage"`
@@ -92,6 +94,53 @@ type Turn struct {
 	DurationMs int64
 	// Finished is true once a turn_duration record closed the turn.
 	Finished bool
+
+	// Claude Code writes one line per content block of a response, each with
+	// the same message id and a copy of the response's usage: count each id
+	// once, keeping its last (final) usage.
+	usageByID map[string]Usage
+	usageNoID Usage
+}
+
+func (u *Usage) add(v Usage) {
+	u.InputTokens += v.InputTokens
+	u.OutputTokens += v.OutputTokens
+	u.CacheCreationInputTokens += v.CacheCreationInputTokens
+	u.CacheReadInputTokens += v.CacheReadInputTokens
+}
+
+func (t *Turn) addUsage(id string, u Usage) {
+	if id == "" {
+		t.usageNoID.add(u)
+	} else {
+		if t.usageByID == nil {
+			t.usageByID = map[string]Usage{}
+		}
+		t.usageByID[id] = u
+	}
+	t.Usage = t.usageNoID
+	for _, v := range t.usageByID {
+		t.Usage.add(v)
+	}
+}
+
+// Merge appends next to t: a free-text answer to a question mid-task shows
+// up in the transcript as a new prompt, but belongs to the same task.
+func (t Turn) Merge(next Turn) Turn {
+	if t.ToolCalls == nil {
+		t.ToolCalls = map[string]int{}
+	}
+	for k, v := range next.ToolCalls {
+		t.ToolCalls[k] += v
+	}
+	t.AllText = append(append([]string{}, t.AllText...), next.AllText...)
+	if next.Answer != "" {
+		t.Answer = next.Answer
+	}
+	t.Usage.add(next.Usage)
+	t.DurationMs += next.DurationMs
+	t.Finished = next.Finished
+	return t
 }
 
 // ReplCalls is how many Code Mode scripts (the REPL tool) ran in the turn.
@@ -132,10 +181,7 @@ func Parse(r io.Reader) ([]Turn, error) {
 					var m message
 					if json.Unmarshal(e.Message, &m) == nil {
 						if m.Usage != nil {
-							cur.Usage.InputTokens += m.Usage.InputTokens
-							cur.Usage.OutputTokens += m.Usage.OutputTokens
-							cur.Usage.CacheCreationInputTokens += m.Usage.CacheCreationInputTokens
-							cur.Usage.CacheReadInputTokens += m.Usage.CacheReadInputTokens
+							cur.addUsage(m.ID, *m.Usage)
 						}
 						var blocks []block
 						if json.Unmarshal(m.Content, &blocks) == nil {
@@ -195,7 +241,7 @@ func isPrompt(e Entry) bool {
 	}
 	var s string
 	if json.Unmarshal(m.Content, &s) == nil {
-		return strings.TrimSpace(s) != "" && !strings.HasPrefix(strings.TrimSpace(s), "<")
+		return strings.TrimSpace(unwrapPasted(s)) != "" && !isMarkup(s)
 	}
 	var blocks []block
 	if json.Unmarshal(m.Content, &blocks) != nil {
@@ -206,11 +252,41 @@ func isPrompt(e Entry) bool {
 		if b.Type == "tool_result" {
 			return false
 		}
-		if b.Type == "text" && strings.TrimSpace(b.Text) != "" && !strings.HasPrefix(strings.TrimSpace(b.Text), "<") {
+		if b.Type == "text" && strings.TrimSpace(unwrapPasted(b.Text)) != "" && !isMarkup(b.Text) {
 			hasText = true
 		}
 	}
 	return hasText
+}
+
+// markupPrefixes start the user records Claude Code writes itself (slash
+// commands, ! shell output, reminders, hook output). Other text that starts
+// with "<" (XML or HTML in a prompt) is a real prompt.
+var markupPrefixes = []string{
+	"<command-", "<local-command-", "<bash-", "<system-reminder>", "<task-notification>",
+	"<user-prompt-submit-hook>", "<user-memory-input>", "<local-command-caveat>",
+}
+
+// pastedRe matches the wrapper Claude Code (2.1.346) puts around pasted
+// text, which is how a long prompt sent to the terminal arrives.
+var pastedRe = regexp.MustCompile(`(?s)<pasted_content id="[^"]*">\n?(.*?)\n?</pasted_content(?: id="[^"]*")?>`)
+
+// unwrapPasted replaces each pasted-text wrapper with its content.
+func unwrapPasted(s string) string {
+	if !strings.Contains(s, "<pasted_content") {
+		return s
+	}
+	return pastedRe.ReplaceAllString(s, "$1")
+}
+
+func isMarkup(s string) bool {
+	s = strings.TrimSpace(unwrapPasted(s))
+	for _, p := range markupPrefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func promptText(e Entry) string {
@@ -218,14 +294,14 @@ func promptText(e Entry) string {
 	_ = json.Unmarshal(e.Message, &m)
 	var s string
 	if json.Unmarshal(m.Content, &s) == nil {
-		return s
+		return unwrapPasted(s)
 	}
 	var blocks []block
 	_ = json.Unmarshal(m.Content, &blocks)
 	var parts []string
 	for _, b := range blocks {
 		if b.Type == "text" {
-			parts = append(parts, b.Text)
+			parts = append(parts, unwrapPasted(b.Text))
 		}
 	}
 	return strings.Join(parts, "\n")
@@ -259,5 +335,20 @@ func FindTurn(turns []Turn, prompt string, occurrence int) (Turn, bool) {
 	}
 	return Turn{}, false
 }
+
+// FindTurnFrom returns the index of the first turn at or after from whose
+// prompt matches, or -1.
+func FindTurnFrom(turns []Turn, prompt string, from int) int {
+	want := normalize(prompt)
+	for i := max(from, 0); i < len(turns); i++ {
+		if normalize(turns[i].Prompt) == want {
+			return i
+		}
+	}
+	return -1
+}
+
+// Normalize is how prompts are compared: whitespace runs collapse.
+func Normalize(s string) string { return normalize(s) }
 
 func normalize(s string) string { return strings.Join(strings.Fields(s), " ") }

@@ -71,6 +71,9 @@ func cmdSetup(args []string) int {
 	if err != nil {
 		return fail(err)
 	}
+	if err := setup.RecordInstall(env, changes); err != nil {
+		fmt.Fprintln(os.Stderr, "warning: could not record the install:", err)
+	}
 	fmt.Println("\nDone. Quit Claude Desktop completely (Cmd+Q on macOS, File > Exit on Windows) and open it again.")
 	return 0
 }
@@ -80,13 +83,18 @@ func cmdUninstall(args []string) int {
 	dry := fs.Bool("dry-run", false, "show the diff, change nothing")
 	yes := fs.Bool("yes", false, "apply without asking")
 	keep := fs.Bool("keep-code-mode", false, "leave "+setup.CodeModeEnv+" in Claude Code's settings.json")
+	remove := fs.Bool("remove-code-mode", false, "remove "+setup.CodeModeEnv+" even if it was set before delegate was installed")
 	_ = fs.Parse(args)
 
 	env, err := setup.HostEnv()
 	if err != nil {
 		return fail(err)
 	}
-	changes, err := setup.PlanUninstall(env, *keep)
+	removeCodeMode := !*keep && (*remove || env.AddedCodeMode())
+	if !*keep && !removeCodeMode {
+		fmt.Println("Leaving " + setup.CodeModeEnv + " in settings.json: delegate setup did not add it (pass --remove-code-mode to remove it anyway).")
+	}
+	changes, err := setup.PlanUninstall(env, removeCodeMode)
 	if err != nil {
 		return fail(err)
 	}
@@ -111,6 +119,7 @@ func cmdUninstall(args []string) int {
 	if err != nil {
 		return fail(err)
 	}
+	env.ForgetInstall()
 	if p, err := registry.DefaultPath(); err == nil {
 		for _, f := range []string{p, p + ".lock"} {
 			if os.Remove(f) == nil {

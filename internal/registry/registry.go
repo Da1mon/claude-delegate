@@ -15,10 +15,12 @@ import (
 
 // Task is one prompt sent to a worker.
 type Task struct {
-	ID       int       `json:"id"`
-	Prompt   string    `json:"prompt"`
-	BaseTurn uint64    `json:"base_turn"`
-	SentAt   time.Time `json:"sent_at"`
+	ID     int    `json:"id"`
+	Prompt string `json:"prompt"`
+	// TurnIndex is how many turns the transcript had when the task was
+	// sent: the task's own turn is the first matching prompt from there.
+	TurnIndex int       `json:"turn_index"`
+	SentAt    time.Time `json:"sent_at"`
 }
 
 // Worker is a handle: one interactive Claude Code session in one terminal.

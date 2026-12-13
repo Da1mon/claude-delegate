@@ -197,7 +197,7 @@ func TestStartAnswersDialogs(t *testing.T) {
 		t.Fatalf("keys = %v, want trust + consent", e.api.keys)
 	}
 	p := e.api.runParams
-	if p.Name != "cd-my-proj" || p.Cwd != e.proj || !p.Keep || !p.NoParent || p.Env["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] != "1" {
+	if p.Name != "cd-my-proj" || p.Cwd != e.proj || p.Keep || !p.NoParent || p.Env["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"] != "1" {
 		t.Fatalf("run params = %+v", p)
 	}
 	argv := strings.Join(p.Argv, " ")
@@ -474,9 +474,20 @@ func TestRespond(t *testing.T) {
 	if err != nil || r.Sent != "text" || f.sent[len(f.sent)-1] != "use the staging branch" {
 		t.Fatalf("text answer: %+v %v %v", r, err, f.sent)
 	}
-	f.term.Status.State = "idle"
 	if r, err := e.svc.Respond(ctx, "w", "", []string{"down", "enter"}); err != nil || r.Sent != "keys: down enter" {
 		t.Fatalf("raw keys: %+v %v", r, err)
+	}
+	if _, err := e.svc.Respond(ctx, "w", "", []string{"ctrl+c"}); CodeOf(err) != CodeInvalidArgs {
+		t.Fatalf("ctrl+c must be refused: %v", err)
+	}
+	f.term.Status.Kind = "permission"
+	if _, err := e.svc.Respond(ctx, "w", "2, always", nil); CodeOf(err) != CodeInvalidArgs {
+		t.Fatalf("free text on a permission prompt must be refused: %v", err)
+	}
+	f.term.Status.Kind = ""
+	f.term.Status.State = "idle"
+	if _, err := e.svc.Respond(ctx, "w", "", []string{"enter"}); CodeOf(err) != CodeWorkerNotBlocked {
+		t.Fatalf("keys while idle must be refused: %v", err)
 	}
 	f.term.Status.State = "blocked"
 	if _, err := e.svc.Respond(ctx, "w", "", nil); CodeOf(err) != CodeInvalidArgs {
