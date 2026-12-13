@@ -97,3 +97,11 @@ func TestDefaultPath(t *testing.T) {
 		t.Fatalf("%q %v", p, err)
 	}
 }
+
+func TestDefaultPathOverride(t *testing.T) {
+	t.Setenv("DELEGATE_STATE_DIR", "/x/delegate")
+	p, err := DefaultPath()
+	if err != nil || p != "/x/delegate/workers.json" {
+		t.Fatalf("%q %v", p, err)
+	}
+}

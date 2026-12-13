@@ -59,9 +59,13 @@ func Open(path string) (*Store, error) {
 	return &Store{path: path}, nil
 }
 
-// DefaultPath is $XDG_STATE_HOME/claude-delegate/workers.json or
+// DefaultPath is $DELEGATE_STATE_DIR/workers.json, else
+// $XDG_STATE_HOME/claude-delegate/workers.json, else
 // ~/.local/state/claude-delegate/workers.json.
 func DefaultPath() (string, error) {
+	if d := os.Getenv("DELEGATE_STATE_DIR"); d != "" {
+		return filepath.Join(d, "workers.json"), nil
+	}
 	base := os.Getenv("XDG_STATE_HOME")
 	if base == "" {
 		home, err := os.UserHomeDir()

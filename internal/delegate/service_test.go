@@ -163,6 +163,7 @@ func newEnv(t *testing.T, api *fakeAPI) env {
 	cfg.StartupTimeout = 2 * time.Second
 	svc := New(api, store, cfg)
 	svc.pause = time.Millisecond
+	settleTime = 50 * time.Millisecond
 	return env{svc: svc, api: api, store: store, claude: cfg.ClaudeDir, proj: proj}
 }
 

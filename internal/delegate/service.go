@@ -473,14 +473,38 @@ func (s *Service) Wait(ctx context.Context, id string, timeout time.Duration, ma
 	default:
 		out.Status = StatusDone
 		if out.TaskID > 0 {
-			if r, rerr := s.Result(ctx, id, out.TaskID, maxChars); rerr == nil {
+			if r, rerr := s.settledResult(ctx, id, out.TaskID, maxChars); rerr == nil {
 				out.Result = &r
+				if !r.Finished {
+					out.Hint = "Транскрипт ещё дописывается: если ответ неполный, вызовите get_result."
+				}
 			} else {
 				out.Hint = "Результат не прочитан: " + rerr.Error()
 			}
 		}
 	}
 	return out, nil
+}
+
+// settleTime bounds how long wait gives Claude Code to flush the end of a
+// turn to the transcript after the core has already reported "done".
+var settleTime = 5 * time.Second
+
+// settledResult reads the result, re-reading the local transcript briefly
+// until the turn's closing record is there.
+func (s *Service) settledResult(ctx context.Context, id string, taskID, maxChars int) (Result, error) {
+	deadline := time.Now().Add(settleTime)
+	for {
+		r, err := s.Result(ctx, id, taskID, maxChars)
+		if (err == nil && r.Finished) || time.Now().After(deadline) {
+			return r, err
+		}
+		select {
+		case <-ctx.Done():
+			return r, err
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
 }
 
 // Result is a task's result, read from the transcript.
