@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"syscall"
 	"time"
 )
 
@@ -123,14 +122,10 @@ func (s *Store) locked(write bool, fn func(map[string]Worker) error) error {
 		return err
 	}
 	defer func() { _ = lf.Close() }()
-	how := syscall.LOCK_SH
-	if write {
-		how = syscall.LOCK_EX
-	}
-	if err := syscall.Flock(int(lf.Fd()), how); err != nil {
+	if err := lockFile(lf, write); err != nil {
 		return err
 	}
-	defer func() { _ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN) }()
+	defer func() { _ = unlockFile(lf) }()
 
 	var f file
 	b, err := os.ReadFile(s.path)

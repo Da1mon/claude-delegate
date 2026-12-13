@@ -200,7 +200,7 @@ func (s *Service) Start(ctx context.Context, p StartParams) (WorkerInfo, error) 
 	}
 	id := sanitizeName(name)
 	if id == "" {
-		return WorkerInfo{}, errf(CodeInvalidArgs, "Имя: латиница, цифры, - и _.", "недопустимое имя воркера %q", name)
+		return WorkerInfo{}, errf(CodeInvalidArgs, "Use a-z, 0-9, - and _.", "invalid worker name %q", name)
 	}
 	model := firstNonEmpty(p.Model, s.cfg.Model)
 	mode := firstNonEmpty(p.PermissionMode, s.cfg.PermissionMode)
@@ -209,8 +209,8 @@ func (s *Service) Start(ctx context.Context, p StartParams) (WorkerInfo, error) 
 	if old, err := s.store.Get(id); err == nil {
 		if t, gerr := s.api.Get(ctx, old.Terminal); gerr == nil && t.State == "live" {
 			return WorkerInfo{}, errf(CodeWorkerExists,
-				"Используйте этот воркер (send_task) или остановите его (stop_worker), либо задайте другое name.",
-				"воркер %q уже запущен в %s", id, old.ProjectDir)
+				"Use this worker (send_task), stop it (stop_worker), or pick another name.",
+				"worker %q is already running in %s", id, old.ProjectDir)
 		} else if errors.Is(gerr, hc.ErrUnavailable) {
 			return WorkerInfo{}, fromHC(gerr, id)
 		}
@@ -266,15 +266,15 @@ func (s *Service) Start(ctx context.Context, p StartParams) (WorkerInfo, error) 
 		_ = s.forget(w.ID)
 		return WorkerInfo{}, &Error{
 			Code:    CodeCodeModeUnavailable,
-			Message: "Code Mode не включился: " + codeMode,
-			Hint: "Проверьте модель (полное имя, например claude-opus-5-5), версию Claude Code (>= 2.1.323) и " +
-				"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 в ~/.claude/settings.json.",
+			Message: "Code Mode did not turn on: " + codeMode,
+			Hint: "Check the model (a full id such as claude-opus-5-5), the Claude Code version (>= 2.1.323) and " +
+				"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 in ~/.claude/settings.json (run `delegate doctor`).",
 			Screen: screen,
 		}
 	}
 	wi := info(w, status)
 	if codeMode != "on" {
-		wi.Note = "Code Mode не включён: воркер работает обычными инструментами."
+		wi.Note = "Code Mode is off: the worker uses ordinary tools."
 	}
 	return wi, nil
 }
@@ -291,15 +291,15 @@ func (s *Service) awaitReady(ctx context.Context, w registry.Worker) (codeMode, 
 		}
 		st := statusOf(t)
 		if st == StatusDead {
-			return "", "", &Error{Code: CodeWorkerDead, Message: "claude завершился при запуске",
-				Hint: "Проверьте, что `claude` запускается в этой папке вручную.", Screen: s.screen(ctx, w.Terminal, 40)}
+			return "", "", &Error{Code: CodeWorkerDead, Message: "claude exited during startup",
+				Hint: "Check that `claude` starts in this folder by hand.", Screen: s.screen(ctx, w.Terminal, 40)}
 		}
 		screen := s.screen(ctx, w.Terminal, 0)
 		switch {
 		case strings.Contains(screen, markTrust) && !answeredTrust:
 			if !s.cfg.TrustFolder {
-				return "", "", &Error{Code: CodeStartupStuck, Message: "Claude Code спрашивает, доверять ли папке",
-					Hint: "Ответьте через respond или запустите claude в этой папке один раз вручную.", Screen: screen}
+				return "", "", &Error{Code: CodeStartupStuck, Message: "Claude Code asks whether to trust the folder",
+					Hint: "Ask the user, then answer with respond, or run claude in this folder once by hand.", Screen: screen}
 			}
 			if err := s.api.Keys(ctx, w.Terminal, []string{"down", "enter"}); err != nil {
 				return "", "", fromHC(err, w.ID)
@@ -318,7 +318,7 @@ func (s *Service) awaitReady(ctx context.Context, w registry.Worker) (codeMode, 
 		} else if strings.Contains(screen, markCodeModeOn) {
 			codeMode = "on"
 		} else if strings.Contains(screen, markCodeModeLater) {
-			codeMode = "off: включится только после перезапуска сессии"
+			codeMode = "off: it turns on only after the session restarts"
 		}
 		if st == StatusIdle || st == StatusDone {
 			if codeMode == "unknown" {
@@ -327,12 +327,12 @@ func (s *Service) awaitReady(ctx context.Context, w registry.Worker) (codeMode, 
 			return codeMode, StatusIdle, nil
 		}
 		if st == StatusBlocked {
-			return "", "", &Error{Code: CodeStartupStuck, Message: "при запуске Claude Code ждёт ответа",
-				Hint: "Ответьте через respond (воркер уже зарегистрирован) или остановите его.", Screen: screen}
+			return "", "", &Error{Code: CodeStartupStuck, Message: "Claude Code is waiting for an answer during startup",
+				Hint: "Answer with respond (the worker is registered) or stop it.", Screen: screen}
 		}
 		if time.Now().After(deadline) {
-			return "", "", &Error{Code: CodeStartupStuck, Message: "сессия не стала готовой за отведённое время",
-				Hint: "Посмотрите экран и ответьте через respond, либо stop_worker.", Screen: screen}
+			return "", "", &Error{Code: CodeStartupStuck, Message: "the session did not become ready in time",
+				Hint: "Read the screen and answer with respond, or stop_worker.", Screen: screen}
 		}
 		// The core holds this until the program reports a status, or the
 		// timeout passes; the pause keeps an idle-but-not-ready screen from
@@ -359,7 +359,7 @@ type SendResult struct {
 // Send gives a task to an idle worker.
 func (s *Service) Send(ctx context.Context, id, prompt string) (SendResult, error) {
 	if strings.TrimSpace(prompt) == "" {
-		return SendResult{}, errf(CodeInvalidArgs, "", "пустой prompt")
+		return SendResult{}, errf(CodeInvalidArgs, "", "empty prompt")
 	}
 	w, err := s.worker(id)
 	if err != nil {
@@ -371,14 +371,14 @@ func (s *Service) Send(ctx context.Context, id, prompt string) (SendResult, erro
 	}
 	switch statusOf(t) {
 	case StatusDead:
-		return SendResult{}, errf(CodeWorkerDead, "Запустите воркер заново через start_worker.", "терминал воркера %q завершён", id)
+		return SendResult{}, errf(CodeWorkerDead, "Start the worker again with start_worker.", "worker %q's terminal has exited", id)
 	case StatusBlocked:
-		return SendResult{}, &Error{Code: CodeWorkerBlocked, Message: "воркер ждёт ответа на вопрос",
-			Hint: "Ответьте через respond.", Screen: s.screen(ctx, w.Terminal, 0)}
+		return SendResult{}, &Error{Code: CodeWorkerBlocked, Message: "the worker is waiting for an answer",
+			Hint: "Show the user the question, then answer with respond.", Screen: s.screen(ctx, w.Terminal, 0)}
 	case StatusWorking:
-		return SendResult{}, errf(CodeWorkerBusy, "Дождитесь окончания текущей задачи через wait.", "воркер %q занят", id)
+		return SendResult{}, errf(CodeWorkerBusy, "Wait for the current task with wait; do not resend it.", "worker %q is busy", id)
 	case StatusStarting:
-		return SendResult{}, errf(CodeWorkerBusy, "Повторите через несколько секунд.", "воркер %q ещё не готов", id)
+		return SendResult{}, errf(CodeWorkerBusy, "Try again in a few seconds.", "worker %q is not ready yet", id)
 	}
 	res, err := s.api.Send(ctx, w.Terminal, prompt, callerID(id), false)
 	if err != nil {
@@ -399,7 +399,7 @@ func (s *Service) Send(ctx context.Context, id, prompt string) (SendResult, erro
 	}
 	out := SendResult{Worker: id, TaskID: task.ID, Status: StatusWorking}
 	if res.Started != nil && !*res.Started {
-		out.Note = "Задача отправлена, но воркер пока не начал работу; wait покажет, что происходит."
+		out.Note = "The task was sent but the worker has not started yet; wait shows what happens."
 	}
 	return out, nil
 }
@@ -454,32 +454,32 @@ func (s *Service) Wait(ctx context.Context, id string, timeout time.Duration, ma
 	switch {
 	case st == StatusDead:
 		out.Status = StatusDead
-		out.Hint = "Сессия завершилась. Результат последней задачи можно прочитать через get_result; для новых задач — start_worker."
+		out.Hint = "The session ended. get_result reads the last task's result; start_worker for new tasks."
 	case st == StatusBlocked:
 		out.Status = StatusBlocked
 		out.Question = strings.TrimSpace(strings.Join(nonEmpty(t.Status.Kind, t.Status.Msg), ": "))
 		out.Screen = tail(s.screen(ctx, w.Terminal, 0), 30)
-		out.Hint = "Ответьте через respond: answer = yes, no, номер варианта или текст."
+		out.Hint = "The worker asks for permission or input. Show the user the question and the command, and call respond (yes, no, an option number or text) only after the user decides."
 	case st == StatusError:
 		out.Status = StatusError
 		out.Screen = tail(s.screen(ctx, w.Terminal, 0), 30)
 	case !wr.Ended || st == StatusWorking:
 		out.Status = StatusTimeout
-		out.Hint = "Задача ещё выполняется: вызовите wait снова."
+		out.Hint = "Still working: call wait again. Do not resend the task."
 	case wr.Reason == "not_started":
 		out.Status = StatusIdle
 		out.Screen = tail(s.screen(ctx, w.Terminal, 0), 20)
-		out.Hint = "Воркер не начал задачу: посмотрите экран; при необходимости отправьте её снова."
+		out.Hint = "The worker did not start the task: read the screen; send it again if needed."
 	default:
 		out.Status = StatusDone
 		if out.TaskID > 0 {
 			if r, rerr := s.settledResult(ctx, id, out.TaskID, maxChars); rerr == nil {
 				out.Result = &r
 				if !r.Finished {
-					out.Hint = "Транскрипт ещё дописывается: если ответ неполный, вызовите get_result."
+					out.Hint = "The transcript is still being written: if the answer looks incomplete, call get_result."
 				}
 			} else {
-				out.Hint = "Результат не прочитан: " + rerr.Error()
+				out.Hint = "Could not read the result: " + rerr.Error()
 			}
 		}
 	}
@@ -548,12 +548,12 @@ func (s *Service) Result(_ context.Context, id string, taskID, maxChars int) (Re
 			}
 		}
 		if !found {
-			return Result{}, errf(CodeTaskNotFound, "", "у воркера %q нет задачи %d", id, taskID)
+			return Result{}, errf(CodeTaskNotFound, "", "worker %q has no task %d", id, taskID)
 		}
 	}
 	path, err := transcript.Path(s.cfg.ClaudeDir, w.ProjectDir, w.SessionID)
 	if err != nil {
-		return Result{}, errf(CodeTranscriptNotFound, "Сессия ещё не записала транскрипт; повторите позже.", "%v", err)
+		return Result{}, errf(CodeTranscriptNotFound, "The session has not written its transcript yet; try again later.", "%v", err)
 	}
 	turns, err := transcript.ParseFile(path)
 	if err != nil {
@@ -561,8 +561,8 @@ func (s *Service) Result(_ context.Context, id string, taskID, maxChars int) (Re
 	}
 	turn, ok := transcript.FindTurn(turns, task.Prompt, occurrence)
 	if !ok {
-		return Result{}, errf(CodeTaskNotFound, "Задача ещё не попала в транскрипт; повторите через wait.",
-			"задача %d не найдена в транскрипте", taskID)
+		return Result{}, errf(CodeTaskNotFound, "The task is not in the transcript yet; call wait first.",
+			"task %d is not in the transcript", taskID)
 	}
 	ans, cut := truncate(turn.Answer, maxChars)
 	return Result{
@@ -593,11 +593,11 @@ func (s *Service) Respond(ctx context.Context, id, answer string, keys []string)
 	}
 	st := statusOf(t)
 	if st == StatusDead {
-		return RespondResult{}, errf(CodeWorkerDead, "", "терминал воркера %q завершён", id)
+		return RespondResult{}, errf(CodeWorkerDead, "", "worker %q's terminal has exited", id)
 	}
 	if len(keys) == 0 && st != StatusBlocked {
-		return RespondResult{}, errf(CodeWorkerNotBlocked, "Для новой задачи используйте send_task.",
-			"воркер %q не ждёт ответа (статус %s)", id, st)
+		return RespondResult{}, errf(CodeWorkerNotBlocked, "Use send_task for a new task.",
+			"worker %q is not waiting for an answer (status %s)", id, st)
 	}
 	var sent string
 	a := strings.TrimSpace(strings.ToLower(answer))
@@ -615,7 +615,7 @@ func (s *Service) Respond(ctx context.Context, id, answer string, keys []string)
 		sent = a
 		err = s.api.Keys(ctx, w.Terminal, []string{a})
 	case a == "":
-		return RespondResult{}, errf(CodeInvalidArgs, "", "нужен answer или keys")
+		return RespondResult{}, errf(CodeInvalidArgs, "", "answer or keys is required")
 	default:
 		sent = "text"
 		_, err = s.api.Send(ctx, w.Terminal, answer, callerID(id), true)
@@ -666,7 +666,7 @@ func (s *Service) Stop(ctx context.Context, id string) (StopResult, error) {
 func (s *Service) worker(id string) (registry.Worker, error) {
 	w, err := s.store.Get(id)
 	if errors.Is(err, registry.ErrNotFound) {
-		return w, errf(CodeWorkerNotFound, "Список воркеров — list_workers; новый — start_worker.", "нет воркера %q", id)
+		return w, errf(CodeWorkerNotFound, "list_workers lists workers; start_worker starts one.", "no worker %q", id)
 	}
 	return w, err
 }
@@ -698,15 +698,15 @@ func (s *Service) screen(ctx context.Context, terminal string, lines int) string
 
 func resolveDir(dir string) (string, error) {
 	if dir == "" || !filepath.IsAbs(dir) {
-		return "", errf(CodeInvalidArgs, "Укажите абсолютный путь к папке проекта.", "project_dir должен быть абсолютным путём: %q", dir)
+		return "", errf(CodeInvalidArgs, "Give an absolute path to the project folder; ask the user if unsure.", "project_dir must be an absolute path: %q", dir)
 	}
 	real, err := filepath.EvalSymlinks(dir)
 	if err != nil {
-		return "", errf(CodeInvalidArgs, "", "папка проекта недоступна: %v", err)
+		return "", errf(CodeInvalidArgs, "", "project folder is not accessible: %v", err)
 	}
 	st, err := os.Stat(real)
 	if err != nil || !st.IsDir() {
-		return "", errf(CodeInvalidArgs, "", "%q не папка", dir)
+		return "", errf(CodeInvalidArgs, "", "%q is not a folder", dir)
 	}
 	return real, nil
 }
@@ -783,7 +783,7 @@ func truncate(s string, n int) (string, bool) {
 	if len(r) <= n {
 		return s, false
 	}
-	return string(r[:n]) + "\n…[обрезано]", true
+	return string(r[:n]) + "\n…[truncated]", true
 }
 
 func taskPrompt(tasks []registry.Task, id int) string {

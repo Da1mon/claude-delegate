@@ -52,7 +52,7 @@ func CodeOf(err error) string {
 	return ""
 }
 
-const hintStartHerdr = "Откройте приложение Herdr или выполните `hc server start`, затем повторите."
+const hintStartHerdr = "Herdr Core is not running. Ask the user to open the Herdr app or run `hc server start`, then try again."
 
 // fromHC maps a core error to a delegate error.
 func fromHC(err error, worker string) error {
@@ -70,13 +70,13 @@ func fromHC(err error, worker string) error {
 	case "unavailable", "unreachable", "hc_missing":
 		return &Error{Code: CodeMuxUnavailable, Message: err.Error(), Hint: hintStartHerdr}
 	case "not_found", "finished":
-		return errf(CodeWorkerDead, "Остановите воркер через stop_worker и запустите заново через start_worker.",
-			"терминал воркера %q больше не работает: %v", worker, err)
+		return errf(CodeWorkerDead, "Stop the worker with stop_worker and start it again with start_worker.",
+			"worker %q's terminal is gone: %v", worker, err)
 	case "blocked", "status_mismatch":
-		return errf(CodeWorkerBlocked, "Посмотрите вопрос через wait и ответьте через respond.",
-			"воркер %q ждёт ответа: %v", worker, err)
+		return errf(CodeWorkerBlocked, "Read the question with wait, ask the user, then answer with respond.",
+			"worker %q is waiting for an answer: %v", worker, err)
 	case "name_taken":
-		return errf(CodeWorkerExists, "Выберите другое имя или остановите старый воркер.", "%v", err)
+		return errf(CodeWorkerExists, "Pick another name or stop the old worker.", "%v", err)
 	case "invalid_params":
 		return errf(CodeInvalidArgs, "", "%v", err)
 	}
