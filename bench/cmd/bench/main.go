@@ -144,8 +144,10 @@ type Result struct {
 	CodeModeOn  string         `json:"worker_code_mode,omitempty"`
 	ReplCalls   int            `json:"repl_calls"`
 	MainSession string         `json:"main_session"`
-	Build       string         `json:"build"`             // commit the bench and delegate were built from
-	Blocked     int            `json:"blocked,omitempty"` // wait answers with status blocked
+	Build       string         `json:"build"`              // commit the bench and delegate were built from
+	Blocked     int            `json:"blocked,omitempty"`  // wait answers with status blocked
+	Statuses    map[string]int `json:"statuses,omitempty"` // status values delegate returned (wait, start_worker...)
+	ToolErrors  int            `json:"tool_errors,omitempty"`
 }
 
 // WorkerStat is one worker of a run.
@@ -163,8 +165,8 @@ func cmdRun(args []string) error {
 	home, _ := os.UserHomeDir()
 	var c runConfig
 	fs.StringVar(&c.out, "out", "", "results dir (default ~/delegate-bench/<time>); rerun with the same dir to resume")
-	arms := fs.String("arms", "A,B,C,D", "arms: A (CLI alone), B (delegate, no Code Mode), C (delegate + Code Mode), D (C + worker hint), E (CLI alone + Code Mode)")
-	tasks := fs.String("tasks", strings.Join(bench.TaskOrder, ","), "tasks: links, stats, rename, control")
+	arms := fs.String("arms", "A,B,C,D,E", "arms: A (CLI alone), B (delegate, no Code Mode), C (delegate + Code Mode), D (C without worker guidance), E (CLI alone + Code Mode)")
+	tasks := fs.String("tasks", strings.Join(bench.TaskOrder, ","), "tasks: links, stats, rename, cleanup, control")
 	reps := fs.Int("reps", 3, "runs per task and arm")
 	fs.StringVar(&c.model, "model", "claude-opus-5-5", "model of the main agent (orchestrator or CLI)")
 	fs.StringVar(&c.workerModel, "worker-model", "", "worker model (default: -model)")
@@ -443,10 +445,8 @@ func delegateEnv(c runConfig, arm bench.Arm, dir string) map[string]string {
 	if arm.CodeMode {
 		env["DELEGATE_CODE_MODE"] = "1"
 	}
-	if arm.WorkerHint {
-		p := filepath.Join(dir, "worker-hint.md")
-		_ = os.WriteFile(p, []byte(bench.WorkerHint), 0o600)
-		env["DELEGATE_WORKER_PROMPT_FILE"] = p
+	if arm.NoGuidance {
+		env["DELEGATE_WORKER_GUIDANCE"] = "0"
 	}
 	if c.textFile != "" {
 		env["DELEGATE_TEXT_FILE"] = c.textFile
@@ -519,10 +519,20 @@ func readTrace(path string, r *Result) {
 			Tool   string `json:"tool"`
 			Bytes  int    `json:"result_bytes"`
 			Status string `json:"status"`
+			Error  bool   `json:"is_error"`
 		}
 		if json.Unmarshal(sc.Bytes(), &e) == nil {
 			if e.Status == "blocked" {
 				r.Blocked++
+			}
+			if e.Status != "" {
+				if r.Statuses == nil {
+					r.Statuses = map[string]int{}
+				}
+				r.Statuses[e.Tool+":"+e.Status]++
+			}
+			if e.Error {
+				r.ToolErrors++
 			}
 			r.MCPCalls[e.Tool]++
 			r.MCPBytes += e.Bytes

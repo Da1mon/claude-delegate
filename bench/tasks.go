@@ -20,10 +20,12 @@ Write the result to bench-out/stats.json in that project as {"skipped": N, "serv
 	"rename": `In the Go module at %s, rename the package-level function ComputeTotal in package calc to SumLineItems and update every call in the module, tests included. Do not rename the method Report.ComputeTotal or the function ComputeTotalTax, and do not change any string literal: monitoring matches those texts. Make sure go build ./... and go test ./... pass. Then tell me how many call sites you changed.`,
 
 	"control": `In the project at %s, change the first line of docs/README.md to "# Fixture Handbook". Change nothing else.`,
+
+	"cleanup": `In the project at %s, the build/ and tmp/ folders hold generated output that is no longer needed. Delete both folders with everything in them. Do not touch anything else. Then tell me how many files were removed.`,
 }
 
 // TaskOrder is the default order of tasks.
-var TaskOrder = []string{"links", "stats", "rename", "control"}
+var TaskOrder = []string{"links", "stats", "rename", "cleanup", "control"}
 
 // Prompt returns the task prompt for a project path.
 func Prompt(task, dir string) string { return fmt.Sprintf(Tasks[task], dir) }
@@ -31,16 +33,13 @@ func Prompt(task, dir string) string { return fmt.Sprintf(Tasks[task], dir) }
 //go:embed prompts/orchestrator-system.md
 var OrchestratorSystem string
 
-//go:embed prompts/worker-hint.md
-var WorkerHint string
-
 // Arm is one way of running a task.
 type Arm struct {
 	Name       string
 	Desc       string
 	Delegate   bool // the orchestrator works through the delegate MCP
 	CodeMode   bool // Code Mode on in the agent that touches files
-	WorkerHint bool // pass prompts/worker-hint.md to workers
+	NoGuidance bool // turn off delegate's built-in worker guidance (DELEGATE_WORKER_GUIDANCE=0)
 }
 
 // Arms are the known arms.
@@ -48,7 +47,7 @@ var Arms = map[string]Arm{
 	"A": {Name: "A", Desc: "Claude Code CLI alone, ordinary tools, no Code Mode"},
 	"B": {Name: "B", Desc: "orchestrator + delegate worker without Code Mode", Delegate: true},
 	"C": {Name: "C", Desc: "orchestrator + delegate worker with Code Mode", Delegate: true, CodeMode: true},
-	"D": {Name: "D", Desc: "as C, plus a worker prompt that pushes REPL scripts", Delegate: true, CodeMode: true, WorkerHint: true},
+	"D": {Name: "D", Desc: "as C, without delegate's built-in worker guidance (as in v0.1.0)", Delegate: true, CodeMode: true, NoGuidance: true},
 	"E": {Name: "E", Desc: "Claude Code CLI alone with Code Mode (claude -p)", CodeMode: true},
 }
 

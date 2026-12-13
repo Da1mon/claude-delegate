@@ -81,21 +81,24 @@ delegate  (~/.local/bin/delegate, one Go binary)
    ▼
 Herdr Core: persistent terminals, one per project
    └─ claude --model claude-opus-5-5 --permission-mode auto --session-id <uuid> --settings <rules>
+             [--effort <level>] --append-system-prompt <worker guidance>
          with Code Mode (the REPL tool)
 ```
 
-One task goes like this. `send_task` pastes the prompt into the worker's terminal. `wait` calls the server-side `terminal.wait`: Herdr Core holds it until the agent's turn ends, the session asks for confirmation, or the timeout passes. When the turn is over, `wait` reads the answer from the `.jsonl` transcript rather than from the screen, and returns it together with the number of Code Mode scripts, tool calls and tokens.
+One task goes like this. `send_task` pastes the prompt into the worker's terminal. `wait` calls the server-side `terminal.wait`: Herdr Core holds it until the agent's turn ends, the session asks for confirmation, or the timeout passes. When the turn is over, `wait` reads the answer from the `.jsonl` transcript rather than from the screen, and returns it together with the number of Code Mode scripts, tool calls, tokens and the worker's context size.
+
+Every worker gets a short guidance appended to its system prompt: work in Code Mode scripts and print only what the next step needs ("read wide, print narrow"), do not end a turn with work still running in the background, and end each task with a short report. `DELEGATE_WORKER_GUIDANCE=0` turns it off.
 
 ## Tools
 
 | Tool | Arguments | Answer |
 |---|---|---|
-| `list_workers` | — | `workers[]`: `worker`, `project_dir`, `status`, `code_mode`, `model`, `session_id`, `last_task_id` |
-| `start_worker` | `project_dir` (absolute), `name?`, `model?` (default `claude-opus-5-5`), `permission_mode?` (`auto` by default, or `acceptEdits`, `default`, `plan`; `bypassPermissions` and `dontAsk` are refused) | handle `worker`, `status: idle`, `code_mode: on`; after 40 s `status: starting`, and `wait` finishes the startup |
-| `send_task` | `worker`, `prompt` (one starting with `/`, `!` or `#` gets a `Task: ` prefix, so Claude Code doesn't read it as a command) | `task_id`, `status: working` |
-| `wait` | `worker`, `timeout_s?` (1–50, default 45), `max_chars?` | `status`: `done` (with `result`), `blocked` (with `question` and `screen`), `timeout`, `error`, `dead`, `idle` (ready, no task, or the task did not start) |
-| `get_result` | `worker`, `task_id?`, `max_chars?` (8000) | `answer`, `truncated`, `finished`, `code_mode_used`, `repl_calls`, `tool_calls`, `tools`, `output_tokens`, `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` (each response counted once), `duration_ms`, `transcript_path` |
-| `respond` | `worker`, `answer` (`yes`, `no`, option number, or text for a question) or `keys` (`enter`, `esc`, arrows, `tab`, `space`, `1`–`9`, `y`, `n`) | what was sent and the new `status`; works only while the worker is `blocked`, and a permission prompt takes no free text; during startup `keys` also work, e.g. for the trust dialog with `DELEGATE_TRUST_FOLDER=0` |
+| `list_workers` | — | `workers[]`: `worker`, `project_dir`, `status`, `code_mode`, `model`, `effort`, `profile`, `session_id`, `last_task_id`, `context_tokens` |
+| `start_worker` | `project_dir` (absolute), `name?`, `model?` (default `claude-opus-5-5`), `permission_mode?` (`auto` by default, or `acceptEdits`, `default`, `plan`; `bypassPermissions` and `dontAsk` are refused), `effort?` (`low`, `medium`, `high`, `xhigh`, `max`; default Claude Code's own), `profile?` (`default` or `read_only`, see below) | handle `worker`, `status: idle`, `code_mode: on`; after 40 s `status: starting`, and `wait` finishes the startup |
+| `send_task` | `worker`, `prompt` (one starting with `/`, `!` or `#` gets a `Task: ` prefix, so Claude Code doesn't read it as a command), `force?` (send past the context limit) | `task_id`, `status: working`, `context_tokens`, and a `note` once the context is past the warning size |
+| `wait` | `worker`, `timeout_s?` (1–50, default 45), `max_chars?` | `status`: `done` (with `result`), `blocked` (with `question` and `screen`), `timeout`, `stalled` (with `screen`), `error`, `dead`, `idle` (ready, no task, or the task did not start) |
+| `get_result` | `worker`, `task_id?`, `max_chars?` (8000) | `answer`, `truncated`, `finished`, `interim`, `background_pending`, `code_mode_used`, `repl_calls`, `tool_calls`, `tools`, `output_tokens`, `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` (each response counted once), `context_tokens`, `duration_ms`, `transcript_path` |
+| `respond` | `worker`, `answer` (`yes`, `no`, option number, or text for a question) or `keys` (`enter`, `esc`, arrows, `tab`, `space`, `1`–`9`, `y`, `n`) | what was sent, the `option` picked as the screen showed it, and the new `status`; works only while the worker is `blocked`, and a permission prompt takes no free text; `yes` presses option 1 only when it reads "Yes", and a number must be an option on the screen; during startup `keys` also work, e.g. for the trust dialog with `DELEGATE_TRUST_FOLDER=0` |
 | `stop_worker` | `worker` | `stopped`, `session_id`, a `resume` command to continue by hand |
 
 Errors come back as a result with `isError` and JSON `{code, message, hint, screen?}`:
@@ -110,9 +113,26 @@ Errors come back as a result with `isError` and JSON `{code, message, hint, scre
 | `worker_blocked` / `worker_not_blocked` | the session is waiting for an answer, or is not |
 | `code_mode_unavailable` | Code Mode did not turn on; the reason is taken from the "isn't available" line |
 | `startup_stuck` | the session was not ready within 90 s; the screen is included |
+| `context_full` | `send_task`: the worker's context is past `DELEGATE_CONTEXT_LIMIT`; start a fresh worker, or set `force` for a small follow-up |
 | `invalid_args`, `task_not_found`, `transcript_not_found`, `internal` | everything else |
 
-`wait` never takes longer than 50 s, because MCP clients cut off long calls. The orchestrator just calls `wait` again while the status is `timeout`. Within one call delegate polls nothing: it holds a single event-driven `terminal.wait`.
+`wait` never takes longer than 50 s, because MCP clients cut off long calls. The orchestrator just calls `wait` again while the status is `timeout`. Within one call delegate holds a single event-driven `terminal.wait`; only the two rare cases below look again once a second.
+
+### Context size, interim and stalled answers
+
+- **Context size.** `context_tokens` is what the worker's context held after its latest response (input plus cache read plus cache creation of that response). A worker keeps its session between tasks, so its context grows. Past `DELEGATE_CONTEXT_WARN` (200k) `send_task` adds a note; past `DELEGATE_CONTEXT_LIMIT` (300k) it refuses with `context_full`, so that a long-lived worker does not run into compaction in the middle of a task. The defaults suit a model with a large context window; set both lower for a smaller one. While the previous task's background work still runs, `send_task` refuses too, unless `force` is set. Start a fresh worker then, with a prompt that carries what it needs; `force: true` sends a small follow-up anyway.
+- **Interim answers.** A worker may end its turn while a command or agent it started in the background still runs; its last message is then not the report. delegate sees this in the transcript (a background start with no task-notification or kill after it), returns the answer with `interim: true` and `background_pending`, and the next `wait` holds until the worker goes on by itself and returns the final report. Claude Code usually keeps reporting work while a background task of its own runs, and then `wait` simply returns the final report; the flag covers the cases where it reports idle. In Code Mode a script cannot use `run_in_background`: a command goes to the background when it outlives the timeout it was awaited with.
+- **Stalled.** If Herdr Core reports the worker settled but the transcript has no answer for the task for `DELEGATE_STALL_GRACE` (15 s), `wait` returns `stalled` with the screen, instead of `done` with nothing.
+
+### Waiting from Claude Code: `delegate wait`
+
+An orchestrator that can run shell commands in the background (a Claude Code session: the Code tab of Claude Desktop, a project thread, a terminal) does not need to call `wait` every 50 s. It sends the task with `send_task` and runs
+
+```bash
+~/.local/bin/delegate wait --worker app            # --timeout 2h by default
+```
+
+with `run_in_background`. The command holds the same event-driven wait in a loop, costs no tokens while it waits, and prints the same JSON as the `wait` tool once the task is done or the worker needs an answer. Exit codes: 0 done, 3 blocked, 4 timeout, 5 interim (run it again for the final report), 6 stalled, 1 error, 2 wrong arguments. It reads the same worker registry as the MCP server, so set the same `DELEGATE_STATE_DIR` if you changed it. The chat tab of Claude Desktop cannot run commands, so there the `wait` tool stays.
 
 ### Permission rules for workers
 
@@ -129,6 +149,8 @@ The e2e test runs a real Code Mode worker and checks that `git push` and `git -C
 - Claude Desktop has no auto mode: no separate classifier checks the chat's decisions, the chat itself decides. The auto-mode classifier runs only inside the worker (Claude Code).
 - With nobody at the computer (overnight runs), a worker that needs your decision stays `blocked` until you answer.
 
+**Read-only workers.** `start_worker` with `profile: "read_only"` is for reviews, audits and research. Such a worker also gets deny rules for the edit tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`; Code Mode scripts edit through the same tools) and a `PreToolUse` hook, `delegate hook read-only`, which refuses a shell command that writes inside the project: output redirections, `rm`, `mv`, `cp`, `touch`, `tee`, `sed -i`, git commands that change the repository, package installs, `find -delete`. Writing outside the project (its scratchpad, `/tmp`) is allowed, here-documents included. The hook fails closed: a call it cannot read, or a hook that cannot run, is refused. It reads the command the way a reviewer would, not the way a shell does: what a script or interpreter writes is not judged.
+
 These rules are a safety net against accidents, not a security boundary. Claude Code's docs say a Bash rule covers the usual way to write a command and can be bypassed by another spelling, and in auto mode the classifier judges a Code Mode script as a whole. Start workers only in folders you trust; `DELEGATE_ALLOWED_ROOTS` limits which ones.
 
 ### Environment variables
@@ -139,6 +161,11 @@ Set them in the `env` block of the `delegate` entry in Desktop's config; `delega
 |---|---|
 | `DELEGATE_MODEL` | default model (`claude-opus-5-5`) |
 | `DELEGATE_PERMISSION_MODE` | default mode (`auto`) |
+| `DELEGATE_EFFORT` | default effort level for workers (`low`, `medium`, `high`, `xhigh`, `max`); empty leaves Claude Code's own |
+| `DELEGATE_CONTEXT_WARN` | `send_task` adds a note past this context size, in tokens (`200k`); `0` turns it off |
+| `DELEGATE_CONTEXT_LIMIT` | `send_task` refuses past this context size unless `force` is set (`300k`); `0` turns it off |
+| `DELEGATE_STALL_GRACE` | how long a settled worker without an answer is looked at before `stalled` (`15s`) |
+| `DELEGATE_WORKER_GUIDANCE` | `0` to stop appending the worker guidance to workers' system prompts |
 | `DELEGATE_HC_BIN` | path to `hc` if it is not in `~/.local/bin` or PATH |
 | `DELEGATE_CLAUDE_BIN` | the claude command. By default delegate finds it: its own PATH, then `~/.local/bin`, `~/.claude/local`, `~/.npm-global/bin`, `~/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, then your login shell |
 | `DELEGATE_TRUST_FOLDER` | `0` to stop workers from answering Claude Code's "trust this folder?" dialog themselves; then `start_worker` stops there and you decide |
@@ -167,7 +194,8 @@ Go was chosen because the official [go-sdk](https://github.com/modelcontextproto
 - Code Mode is experimental: Anthropic may change or remove it in any release. If it disappears, `start_worker` returns `code_mode_unavailable` rather than silently running without it.
 - Code Mode needs a full model id (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2`). It does not turn on with aliases like `sonnet`.
 - Session readiness and the "Code Mode … is on" line are detected on screen at startup. If Claude Code changes these texts, `service.go` needs an update.
-- Answers to confirmations (`respond: yes` presses "1", `no` presses Esc) target the current Claude Code dialogs.
+- Answers to confirmations target the current Claude Code dialogs: numbered options, the highlighted one marked with `❯`. `respond` moves the highlight with the arrows and presses Enter (`yes` only after checking that option 1 reads "Yes"), and `no` presses Esc. Claude Code ignores keys that arrive right after a permission dialog appears, so a press that leaves the dialog as it was is repeated, up to 4 times over about 6 s.
+- Interim answers are recognized from the transcript records Claude Code writes today (`run_in_background` tool calls, `<task-notification>` records, kill tools). If that format changes, an interim answer is reported as final.
 - Code Mode sessions resume only with Code Mode on. If the variable is removed, Claude Code moves such a session to ordinary tools.
 - Only the local machine is supported: remote Herdr machines (`--on`) are not.
 - If Herdr Core restarts, workers are not brought back (that would lose their permission rules): they report `dead`, and you start them again.
@@ -181,14 +209,14 @@ Go was chosen because the official [go-sdk](https://github.com/modelcontextproto
 ```bash
 make test    # unit tests with -race (fake Herdr Core, transcript fixtures)
 make lint    # gofmt, go vet, golangci-lint
-make e2e     # a real worker in Herdr Core; uses your subscription quota (~20 s)
+make e2e     # real workers in Herdr Core; uses your subscription quota (a few minutes)
 make sandbox # install.sh into a temp HOME + the MCP flow with a fake claude; no model, no API key
 ./scripts/build-release.sh v0.0.0-dev   # all release archives into dist/
 ```
 
-The e2e test creates a temp folder with markdown files and starts a worker through `bin/delegate` over MCP. It checks that every broken link is found and nothing extra, that the transcript has `REPL` calls, that `git push` stops for confirmation and `respond` unblocks it, and then stops the worker.
+The e2e test creates a temp folder with markdown files and starts a worker through `bin/delegate` over MCP. It checks that every broken link is found and nothing extra, that the transcript has `REPL` calls, that `context_tokens` is reported, that `git push` stops for confirmation, that strict `respond` refuses an option the real dialog does not have and `yes` picks "1. Yes", that the pipe to `sh` is denied, that a command a Code Mode script moved to the background never comes back as an interim answer taken for final (`delegate wait` returns the report written after it ended), and that a read-only worker with an effort level refuses a shell write through its hook. Then it stops the workers.
 
-`make sandbox` (scripts/sandbox-test.sh) never touches your real setup. It sets `HOME` to a temp folder, seeds a Claude Desktop config and Claude Code settings, and installs the freshly built archive with `install.sh`. It checks that a dry run changes nothing, that install keeps the existing entries and backs both files up, that a second install changes nothing, and that `delegate doctor` passes. Then it runs `go test -tags sandbox ./e2e` against the installed binary, with a private Herdr Core and a fake `claude` (`e2e/fakeclaude`) that writes a canned Code Mode transcript. That run covers the MCP handshake, the tool list, `start_worker` → `send_task` → `wait` → `get_result`, a `git push` permission prompt answered both ways with `respond`, and `stop_worker`. Last, `--uninstall` must restore both files, and the backups must be the original files. The `sandbox` workflow runs the same script on a clean `macos-latest` runner (Apple Silicon) for every push to `staging`, after installing Claude Code and Herdr Core from their official installers. Only the model's own work and Code Mode itself are left to `make e2e`.
+`make sandbox` (scripts/sandbox-test.sh) never touches your real setup. It sets `HOME` to a temp folder, seeds a Claude Desktop config and Claude Code settings, and installs the freshly built archive with `install.sh`. It checks that a dry run changes nothing, that install keeps the existing entries and backs both files up, that a second install changes nothing, and that `delegate doctor` passes. Then it runs `go test -tags sandbox ./e2e` against the installed binary, with a private Herdr Core and a fake `claude` (`e2e/fakeclaude`) that writes a canned Code Mode transcript. That run covers the MCP handshake, the tool list, `start_worker` → `send_task` → `wait` → `get_result`, a `git push` permission prompt answered both ways with `respond`, a menu without "Yes" that strict `respond` refuses, the context size with its warning and limit (`context_full`, then `force`), an interim answer and the final one through the installed `delegate wait`, a hung worker reported `stalled`, a read-only worker with an effort level whose hook (the installed binary) refuses a write, and `stop_worker`. Last, `--uninstall` must restore both files, and the backups must be the original files. The `sandbox` workflow runs the same script on a clean `macos-latest` runner (Apple Silicon) for every push to `staging`, after installing Claude Code and Herdr Core from their official installers. Only the model's own work and Code Mode itself are left to `make e2e`.
 
 Releases: push a tag `vX.Y.Z` and the `release` workflow builds darwin/linux/windows × amd64/arm64 archives with `checksums.txt` and publishes them. Tags with a `-` (like `v0.2.0-rc.1`) become pre-releases: `releases/latest` skips them, so normal installs don't pick them up.
 

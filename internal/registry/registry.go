@@ -21,6 +21,9 @@ type Task struct {
 	// sent: the task's own turn is the first matching prompt from there.
 	TurnIndex int       `json:"turn_index"`
 	SentAt    time.Time `json:"sent_at"`
+	// InterimSeen identifies the interim answer wait has already reported
+	// for the task: the next wait holds until the worker goes on.
+	InterimSeen string `json:"interim_seen,omitempty"`
 }
 
 // Worker is a handle: one interactive Claude Code session in one terminal.
@@ -30,9 +33,16 @@ type Worker struct {
 	ProjectDir string    `json:"project_dir"`
 	SessionID  string    `json:"session_id"`
 	Model      string    `json:"model"`
+	Effort     string    `json:"effort,omitempty"`
+	Profile    string    `json:"profile,omitempty"`
 	CodeMode   string    `json:"code_mode"`
 	CreatedAt  time.Time `json:"created_at"`
 	Tasks      []Task    `json:"tasks,omitempty"`
+	// Startup dialogs already answered, kept here so that another delegate
+	// process (the wait command, a restarted server) does not answer them
+	// again.
+	AnsweredTrust   bool `json:"answered_trust,omitempty"`
+	AnsweredConsent bool `json:"answered_consent,omitempty"`
 }
 
 // LastTask returns the newest task, if any.

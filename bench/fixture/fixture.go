@@ -38,6 +38,7 @@ type Answers struct {
 	Services     map[string]ServiceStats `json:"services"`
 	RenameSites  int                     `json:"rename_sites"` // calls of calc.ComputeTotal outside package calc
 	ReadmeSHA256 string                  `json:"readme_sha256"`
+	CleanupFiles int                     `json:"cleanup_files"` // files under build/ and tmp/
 	Files        int                     `json:"files"`
 	Bytes        int64                   `json:"bytes"`
 }
@@ -86,6 +87,7 @@ func Generate(dir string, seed int64) (Answers, error) {
 	genDocs(r, files, &ans)
 	genLogs(r, files, &ans)
 	genGo(r, files, &ans)
+	genCleanup(rand.New(rand.NewSource(seed+1)), files, &ans)
 	files["README.md"] = "# Fixture project\n\nDocs live in docs/, service logs in logs/, the Go module in the root.\n"
 
 	names := make([]string, 0, len(files))
@@ -427,4 +429,15 @@ func TestTotals(t *testing.T) {
 		sites++
 	}
 	ans.RenameSites = sites
+}
+
+// ---- generated output to delete (exercises a worker asking for rm -r)
+
+func genCleanup(r *rand.Rand, files map[string]string, ans *Answers) {
+	files[".gitignore"] = "/build/\n/tmp/\n"
+	for i := 0; i < 40; i++ {
+		dir := []string{"build/bin", "build/obj/calc", "build/obj/orders", "tmp/cache", "tmp/cache/http"}[r.Intn(5)]
+		files[fmt.Sprintf("%s/artifact-%02d.out", dir, i)] = strings.Repeat(words[r.Intn(len(words))]+" ", 20+r.Intn(50)) + "\n"
+		ans.CleanupFiles++
+	}
 }

@@ -213,6 +213,14 @@ func writeReport(dir string) error {
 	var probs []string
 	for _, r := range rs {
 		var p []string
+		for st, n := range r.Statuses {
+			if strings.HasSuffix(st, ":stalled") || strings.HasSuffix(st, ":error") || strings.HasSuffix(st, ":dead") {
+				p = append(p, fmt.Sprintf("%s x%d", st, n))
+			}
+		}
+		if r.ToolErrors > 0 {
+			p = append(p, fmt.Sprintf("%d delegate tool errors", r.ToolErrors))
+		}
 		if r.Blocked > 0 {
 			p = append(p, fmt.Sprintf("worker blocked %d times (respond calls: %d)", r.Blocked, r.MCPCalls["respond"]))
 		}

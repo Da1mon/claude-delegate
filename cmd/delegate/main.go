@@ -27,6 +27,9 @@ Usage:
   delegate setup [flags]         add delegate to Claude Desktop, turn on Code Mode (shows a diff, backs files up)
   delegate uninstall [flags]     remove delegate from Claude Desktop (and Code Mode unless --keep-code-mode)
   delegate doctor                check prerequisites: Claude Code, Herdr Core, Claude Desktop config
+  delegate wait --worker NAME    wait for a worker's task outside MCP, up to --timeout (default 2h);
+                                 for Claude Code sessions: run it in the background, it costs no tokens
+  delegate hook read-only        the PreToolUse hook of read-only workers (reads the hook input on stdin)
   delegate version               print the version
 `
 
@@ -39,6 +42,10 @@ func main() {
 			os.Exit(cmdUninstall(os.Args[2:]))
 		case "doctor":
 			os.Exit(cmdDoctor(os.Args[2:]))
+		case "wait":
+			os.Exit(cmdWait(os.Args[2:]))
+		case "hook":
+			os.Exit(cmdHook(os.Args[2:]))
 		case "version", "--version", "-version", "-V":
 			fmt.Println(version)
 			return
@@ -61,23 +68,30 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	svc, closeSvc, err := newService()
+	if err != nil {
+		return err
+	}
+	defer closeSvc()
+	return mcpserver.New(svc, version).Run(ctx, &mcp.StdioTransport{})
+}
+
+// newService connects to Herdr Core and the worker registry. A missing hc
+// still gives a service: every call then reports mux_unavailable.
+func newService() (*delegate.Service, func(), error) {
 	bin, err := hc.FindBinary()
 	if err != nil {
-		// Still serve: every tool then reports mux_unavailable with a hint.
 		log.Print(err)
 		bin = "hc"
 	}
 	client := hc.NewClient(hc.CommandDialer(bin))
-	defer func() { _ = client.Close() }()
-
 	path, err := registry.DefaultPath()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	store, err := registry.Open(path)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	svc := delegate.New(client, store, delegate.DefaultConfig())
-	return mcpserver.New(svc, version).Run(ctx, &mcp.StdioTransport{})
+	return delegate.New(client, store, delegate.DefaultConfig()), func() { _ = client.Close() }, nil
 }

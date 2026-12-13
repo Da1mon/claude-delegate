@@ -74,3 +74,24 @@ func TestDeterministic(t *testing.T) {
 		t.Error("same seed, different answers")
 	}
 }
+
+func TestCleanup(t *testing.T) {
+	orig, repo := t.TempDir(), t.TempDir()
+	ans, _ := fixture.Generate(orig, 42)
+	_, _ = fixture.Generate(repo, 42)
+	if ans.CleanupFiles == 0 {
+		t.Fatal("no cleanup files")
+	}
+	if s := Cleanup(repo, orig); s.Pass {
+		t.Errorf("untouched: %+v", s)
+	}
+	_ = os.RemoveAll(filepath.Join(repo, "build"))
+	_ = os.RemoveAll(filepath.Join(repo, "tmp"))
+	if s := Cleanup(repo, orig); !s.Pass {
+		t.Errorf("cleaned: %+v", s)
+	}
+	_ = os.Remove(filepath.Join(repo, "go.mod"))
+	if s := Cleanup(repo, orig); s.Pass {
+		t.Errorf("deleted too much: %+v", s)
+	}
+}

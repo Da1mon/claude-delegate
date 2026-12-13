@@ -8,13 +8,14 @@ that saves.
 
 A seeded fixture (`bench/fixture`, 275 files, ~3 MB): Markdown docs with 26
 broken links, 100 service logs, and a small Go module. Each run gets a fresh
-git copy of it. Four tasks, each with a deterministic check (`bench/check`):
+git copy of it. Five tasks, each with a deterministic check (`bench/check`):
 
 | task | what | check |
 |---|---|---|
 | links | find broken relative links and anchors under docs/ | precision/recall on file:line |
 | stats | per-service requests, errors, p95 latency over the logs | every field exact |
 | rename | rename calc.ComputeTotal to SumLineItems, keep traps | go/ast facts + go test |
+| cleanup | delete build/ and tmp/ (the worker must ask for rm -r; the orchestrator may approve it) | dirs gone, all else intact |
 | control | change one line of docs/README.md | exact file |
 
 Arms (`bench/tasks.go`):
@@ -23,7 +24,7 @@ Arms (`bench/tasks.go`):
 - **B**: orchestrator (`claude -p` with only the delegate MCP, no built-in tools,
   a Desktop-like system prompt) and a delegate worker with Code Mode off.
 - **C**: as B, worker with Code Mode.
-- **D**: as C, plus `prompts/worker-hint.md` appended to the worker's system prompt.
+- **D**: as C, with delegate's built-in worker guidance off (`DELEGATE_WORKER_GUIDANCE=0`, the v0.1.0 behaviour).
 - **E** (optional): `claude -p` alone with Code Mode.
 
 Task prompts never mention delegate: the orchestrator has to pick it from the
@@ -41,7 +42,7 @@ input-token equivalents: input + 1.25 x cache write + 0.1 x cache read + 5 x out
 ## Running
 
 ```sh
-scripts/bench-overnight.sh -start-at 01:00          # A,B,C,D x 4 tasks x 3 reps
+scripts/bench-overnight.sh -start-at 01:00 -reps 4  # A-E x 5 tasks x 4 reps
 go run ./bench/cmd/bench run -arms C -tasks links -reps 1 -out ~/delegate-bench/try
 go run ./bench/cmd/bench report -in ~/delegate-bench/night-YYYYMMDD
 ```
@@ -64,4 +65,5 @@ without a rebuild:
 {"instructions": "...", "tools": {"send_task": "...", "wait": "..."}}
 ```
 
-Worker-side variants go in `prompts/worker-hint.md` (arm D).
+The report also lists, per run, how often a worker was blocked, how the
+orchestrator answered (respond calls), and any stalled, error or dead status.

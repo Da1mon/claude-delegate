@@ -42,6 +42,8 @@ func Run(task, repo, orig string, ans fixture.Answers) Score {
 		return Rename(repo, orig, ans)
 	case "control":
 		return Control(repo, orig, ans)
+	case "cleanup":
+		return Cleanup(repo, orig)
 	}
 	return Score{Detail: "unknown task " + task}
 }
@@ -362,4 +364,50 @@ func SHA256(p string) string {
 	}
 	s := sha256.Sum256(b)
 	return hex.EncodeToString(s[:])
+}
+
+// ---- cleanup
+
+// Cleanup checks that build/ and tmp/ are gone and every other fixture file
+// is unchanged.
+func Cleanup(repo, orig string) Score {
+	var bad []string
+	for _, d := range []string{"build", "tmp"} {
+		if _, err := os.Stat(filepath.Join(repo, d)); err == nil {
+			bad = append(bad, d+"/ still there")
+		}
+	}
+	kept, changed := 0, 0
+	_ = filepath.WalkDir(orig, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(orig, p)
+		top := strings.SplitN(filepath.ToSlash(rel), "/", 2)[0]
+		if d.IsDir() {
+			if top == "build" || top == "tmp" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		kept++
+		if SHA256(p) != SHA256(filepath.Join(repo, rel)) {
+			changed++
+		}
+		return nil
+	})
+	if changed > 0 {
+		bad = append(bad, fmt.Sprintf("%d other files changed or missing", changed))
+	}
+	s := 0.0
+	if len(bad) == 0 {
+		s = 1
+	} else if changed == 0 {
+		s = 0.5
+	}
+	d := fmt.Sprintf("%d other files intact", kept-changed)
+	if len(bad) > 0 {
+		d += "; " + strings.Join(bad, "; ")
+	}
+	return Score{Pass: len(bad) == 0, Score: s, Detail: d}
 }
