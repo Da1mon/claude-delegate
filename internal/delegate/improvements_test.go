@@ -236,7 +236,8 @@ func TestStartEffortProfileAndGuidance(t *testing.T) {
 		}
 	}
 	b, _ := json.Marshal(settings)
-	for _, want := range []string{`"Edit"`, `"Write"`, `"` + e.svc.cfg.Self + ` hook read-only || exit 2"`, `"PreToolUse"`, `"Bash(git push *)"`} {
+	hook, _ := json.Marshal(shellQuote(e.svc.cfg.Self) + " hook read-only || exit 2")
+	for _, want := range []string{`"Edit"`, `"Write"`, string(hook), `"PreToolUse"`, `"Bash(git push *)"`} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("read-only settings lack %s: %s", want, b)
 		}

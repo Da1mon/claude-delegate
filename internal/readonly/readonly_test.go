@@ -2,6 +2,7 @@ package readonly
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -134,7 +135,7 @@ func TestJudge(t *testing.T) {
 func TestRun(t *testing.T) {
 	proj := t.TempDir()
 	var w bytes.Buffer
-	in := `{"tool_name":"Bash","cwd":"` + proj + `","tool_input":{"command":"rm -rf src"}}`
+	in := hookInput(proj, "rm -rf src")
 	if err := Run(strings.NewReader(in), &w, proj); err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +143,7 @@ func TestRun(t *testing.T) {
 		t.Fatalf("out = %s", w.String())
 	}
 	for _, in := range []string{
-		`{"tool_name":"Bash","cwd":"` + proj + `","tool_input":{"command":"ls"}}`,
+		hookInput(proj, "ls"),
 		`{"tool_name":"Read","tool_input":{"file_path":"x"}}`,
 	} {
 		w.Reset()
@@ -157,7 +158,7 @@ func TestRun(t *testing.T) {
 	}
 	// No project given: the input's cwd is the project.
 	w.Reset()
-	_ = Run(strings.NewReader(`{"tool_name":"Bash","cwd":"`+proj+`","tool_input":{"command":"touch a"}}`), &w, "")
+	_ = Run(strings.NewReader(hookInput(proj, "touch a")), &w, "")
 	if w.Len() == 0 {
 		t.Error("cwd as project: not denied")
 	}
@@ -175,4 +176,9 @@ func TestInsideResolvesSymlinks(t *testing.T) {
 	if inside("/etc/hosts", "/", clean(real)) {
 		t.Error("/etc/hosts is outside")
 	}
+}
+
+func hookInput(cwd, command string) string {
+	b, _ := json.Marshal(map[string]any{"tool_name": "Bash", "cwd": cwd, "tool_input": map[string]any{"command": command}})
+	return string(b)
 }
