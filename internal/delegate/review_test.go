@@ -41,7 +41,7 @@ func TestStartReturnsStartingThenWaitFinishes(t *testing.T) {
 	if err != nil || wi.Status != StatusStarting {
 		t.Fatalf("start = %+v, %v", wi, err)
 	}
-	if _, err := e.svc.Send(ctx, wi.Worker, "x"); CodeOf(err) != CodeWorkerBusy {
+	if _, err := e.svc.Send(ctx, wi.Worker, "x", false); CodeOf(err) != CodeWorkerBusy {
 		t.Fatalf("send while starting: %v", err)
 	}
 	if wr, err := e.svc.Wait(ctx, wi.Worker, 30*time.Millisecond, 0); err != nil || wr.Status != StatusTimeout {
