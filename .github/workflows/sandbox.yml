@@ -1,0 +1,43 @@
+name: sandbox
+
+# A clean Apple Silicon Mac for every push to staging: install Claude Code and
+# Herdr Core from scratch, install delegate with install.sh, check the configs,
+# backups and rollback, and run the whole MCP flow with a fake claude.
+# No API key or Claude login is needed: the fake never calls a model.
+on:
+  push:
+    branches: [staging]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install Claude Code
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Herdr Core
+        run: |
+          curl -fsSL https://releases.herdr.dev/core/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Versions
+        run: |
+          uname -m
+          sw_vers
+          claude --version
+          hc --version
+
+      - name: Sandbox test
+        run: ./scripts/sandbox-test.sh
