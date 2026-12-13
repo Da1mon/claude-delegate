@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -23,7 +25,7 @@ import (
 // Config holds the service's settings.
 type Config struct {
 	ClaudeDir       string        // ~/.claude
-	ClaudeBin       string        // "claude"
+	ClaudeBin       string        // absolute path to claude when it can be found
 	Model           string        // default worker model
 	PermissionMode  string        // default worker permission mode
 	StartupTimeout  time.Duration // how long start_worker waits for a ready session
@@ -36,7 +38,7 @@ func DefaultConfig() Config {
 	home, _ := os.UserHomeDir()
 	c := Config{
 		ClaudeDir:       filepath.Join(home, ".claude"),
-		ClaudeBin:       "claude",
+		ClaudeBin:       FindClaude(home),
 		Model:           "claude-opus-5-5",
 		PermissionMode:  "auto",
 		StartupTimeout:  90 * time.Second,
@@ -56,6 +58,30 @@ func DefaultConfig() Config {
 		c.PermissionMode = v
 	}
 	return c
+}
+
+// FindClaude returns the absolute path of claude: from PATH, else the native
+// installer's ~/.local/bin. Herdr Core spawns workers with its own environment,
+// and a core started by launchd has a PATH without ~/.local/bin, so a bare
+// "claude" fails there with "No such file or directory". Falls back to "claude".
+func FindClaude(home string) string {
+	if p, err := exec.LookPath("claude"); err == nil {
+		if abs, err := filepath.Abs(p); err == nil {
+			return abs
+		}
+		return p
+	}
+	exe := "claude"
+	if runtime.GOOS == "windows" {
+		exe += ".exe"
+	}
+	if home != "" {
+		p := filepath.Join(home, ".local", "bin", exe)
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	return "claude"
 }
 
 // Service implements the tools.
