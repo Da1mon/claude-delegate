@@ -23,7 +23,10 @@ scripts/vm-test/down.sh     # delete the VMs and the image, free the ~28 GB
 4. In the VM: installs Claude Code (`claude.ai/install.sh`), Herdr Core
    (`releases.herdr.dev/core/install.sh`) and Claude Desktop (the official zip from
    `downloads.claude.ai`, checked against the sha256 in the Homebrew cask, and its code
-   signature). Opens Desktop once so its config file exists, as on a real Mac.
+   signature). Opens Desktop once so its config file exists, as on a real Mac. Starts the
+   Herdr Core server from the VM's desktop session (a `.command` file opened in Terminal),
+   not over SSH: a server started over SSH spawns workers that cannot read the login
+   keychain, so Claude Code in them loses the sign-in and Code Mode.
 5. Runs delegate's `install.sh --dry-run`, then `--yes`, from the `staging` branch with
    `--prerelease` (or `--channel main` for the latest stable release).
 6. Checks: `delegate doctor` has no FAIL, Desktop's config has `mcpServers.delegate` and
@@ -40,7 +43,8 @@ The VM stays up afterwards, so you can try delegate from Claude Desktop by hand.
 
 Flags: `--channel staging|main`, `--version vX.Y.Z`, `--name delegate-test-2`,
 `--headless` (no window, stops before sign-in), `--no-login`, `--reuse`,
-`--image REF`. `scripts/vm-test/up.sh --help` lists them.
+`--image REF`, `--local-build` (after `install.sh`, swap in a binary built from this
+checkout, to test a fix before it is released; needs Go). `scripts/vm-test/up.sh --help` lists them.
 
 ## `down.sh`
 

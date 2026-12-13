@@ -19,12 +19,13 @@
 #   --headless         no VM window (sign-in is then impossible; the worker test is skipped)
 #   --no-login         stop after the automatic checks, do not wait for sign-in
 #   --reuse            keep an existing VM with this name instead of recreating it
+#   --local-build      after install.sh, replace the binary with one built from this checkout
 set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib.sh"
 
-NAME=delegate-test CHANNEL=staging VERSION="" IMAGE=$DEFAULT_IMAGE HEADLESS=0 LOGIN=1 REUSE=0
+NAME=delegate-test CHANNEL=staging VERSION="" IMAGE=$DEFAULT_IMAGE HEADLESS=0 LOGIN=1 REUSE=0 LOCAL=0
 while [ $# -gt 0 ]; do
   case $1 in
     --name) NAME=${2:?}; shift ;;
@@ -34,6 +35,7 @@ while [ $# -gt 0 ]; do
     --headless) HEADLESS=1 ;;
     --no-login) LOGIN=0 ;;
     --reuse) REUSE=1 ;;
+    --local-build) LOCAL=1 ;;
     -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
     *) die "unknown flag: $1" ;;
   esac
@@ -91,7 +93,15 @@ step "Installing Claude Code (claude.ai/install.sh)"
 vssh "$NAME" 'curl -fsSL https://claude.ai/install.sh | bash >/tmp/claude-install.log 2>&1 || { tail -20 /tmp/claude-install.log; exit 1; }; ~/.local/bin/claude --version'
 
 step "Installing Herdr Core (releases.herdr.dev/core/install.sh)"
-vssh "$NAME" 'curl -fsSL https://releases.herdr.dev/core/install.sh | sh >/tmp/hc-install.log 2>&1 || { tail -20 /tmp/hc-install.log; exit 1; }; ~/.local/bin/hc server start >/dev/null; ~/.local/bin/hc --version'
+vssh "$NAME" 'curl -fsSL https://releases.herdr.dev/core/install.sh | sh >/tmp/hc-install.log 2>&1 || { tail -20 /tmp/hc-install.log; exit 1; }; ~/.local/bin/hc --version'
+# Start the core from the VM's desktop session, as the Herdr app or a Terminal would
+# on a real Mac. A core started over SSH lives in the SSH security session: workers
+# it spawns cannot read the login keychain, so Claude Code there loses the sign-in.
+vssh "$NAME" '~/.local/bin/hc server stop >/dev/null 2>&1 || true
+printf "#!/bin/sh\\n~/.local/bin/hc server start\\nexit\\n" >~/hc-start.command && chmod +x ~/hc-start.command
+open ~/hc-start.command
+for i in $(seq 1 30); do ~/.local/bin/hc server status >/dev/null 2>&1 && exit 0; sleep 1; done
+echo "Herdr Core did not start"; exit 1'
 
 step "Installing Claude Desktop (official zip, sha256 from the Homebrew cask)"
 cask=$(curl -fsSL https://formulae.brew.sh/api/cask/claude.json)
@@ -103,7 +113,7 @@ vssh "$NAME" 'codesign --verify --deep --strict /Applications/Claude.app && echo
 
 # Open Desktop once so its config already exists, as on a real user's Mac: the
 # installer then edits a file Desktop wrote and has to back it up.
-vssh "$NAME" 'open -a Claude; f="$HOME/Library/Application Support/Claude/claude_desktop_config.json"; for i in $(seq 1 60); do [ -f "$f" ] && exit 0; sleep 1; done; echo "Claude Desktop did not create its config"; exit 1'
+vssh "$NAME" 'open /Applications/Claude.app; f="$HOME/Library/Application Support/Claude/claude_desktop_config.json"; for i in $(seq 1 60); do [ -f "$f" ] && exit 0; sleep 1; done; echo "Claude Desktop did not create its config"; exit 1'
 
 # 5. delegate, the way the README tells users to install it.
 if [ "$CHANNEL" = staging ]; then flags="--prerelease"; else flags=""; fi
@@ -113,6 +123,15 @@ step "delegate install.sh --dry-run $flags"
 vssh "$NAME" "curl -fsSL $raw | sh -s -- --dry-run $flags"
 step "delegate install.sh --yes $flags"
 vssh "$NAME" "curl -fsSL $raw | sh -s -- --yes $flags"
+
+if [ "$LOCAL" = 1 ]; then
+  step "Replacing the installed binary with a build of this checkout"
+  root=$(cd "$HERE/../.." && pwd)
+  mkdir -p "$STATE"
+  (cd "$root" && GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -o "$STATE/delegate" ./cmd/delegate)
+  # shellcheck disable=SC2046
+  $(vssh_argv "$NAME") 'cat >~/.local/bin/delegate.new && chmod 755 ~/.local/bin/delegate.new && mv -f ~/.local/bin/delegate.new ~/.local/bin/delegate && ~/.local/bin/delegate version' <"$STATE/delegate"
+fi
 
 # 6. Checks that need no sign-in.
 FAIL=0
@@ -129,7 +148,7 @@ CHECK="MCP handshake with Desktop's environment, 7 tools"
 check python3 "$HERE/mcp_probe.py" handshake -- $(vssh_argv "$NAME") "$DESKTOP_ENV"' ~/.local/bin/delegate'
 
 step "Restarting Claude Desktop so it loads delegate"
-vssh "$NAME" 'osascript -e "quit app \"Claude\"" >/dev/null 2>&1; sleep 3; open -a Claude'
+vssh "$NAME" 'osascript -e "quit app \"Claude\"" >/dev/null 2>&1; sleep 3; open /Applications/Claude.app'
 CHECK="Desktop config still has delegate after Desktop quit"
 check vssh "$NAME" 'sleep 5; plutil -extract mcpServers.delegate json -o - "$HOME/Library/Application Support/Claude/claude_desktop_config.json" >/dev/null'
 
