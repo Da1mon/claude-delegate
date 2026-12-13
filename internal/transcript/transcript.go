@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -196,6 +197,18 @@ func ParseFile(path string) ([]Turn, error) {
 
 // isPrompt reports whether e is a prompt typed or sent by a person (not a
 // tool result, a meta note or a compaction summary).
+// pastedRe matches the wrapper Claude Code puts around pasted text, which is
+// how a long prompt sent to the terminal arrives.
+var pastedRe = regexp.MustCompile(`(?s)<pasted_content id="[^"]*">\n?(.*?)\n?</pasted_content(?: id="[^"]*")?>`)
+
+// unwrapPasted replaces each pasted-text wrapper with its content.
+func unwrapPasted(s string) string {
+	if !strings.Contains(s, "<pasted_content") {
+		return s
+	}
+	return pastedRe.ReplaceAllString(s, "$1")
+}
+
 func isPrompt(e Entry) bool {
 	if e.Type != "user" || e.IsMeta || e.Summary {
 		return false
@@ -206,7 +219,8 @@ func isPrompt(e Entry) bool {
 	}
 	var s string
 	if json.Unmarshal(m.Content, &s) == nil {
-		return strings.TrimSpace(s) != "" && !strings.HasPrefix(strings.TrimSpace(s), "<")
+		s = strings.TrimSpace(unwrapPasted(s))
+		return s != "" && !strings.HasPrefix(s, "<")
 	}
 	var blocks []block
 	if json.Unmarshal(m.Content, &blocks) != nil {
@@ -217,7 +231,7 @@ func isPrompt(e Entry) bool {
 		if b.Type == "tool_result" {
 			return false
 		}
-		if b.Type == "text" && strings.TrimSpace(b.Text) != "" && !strings.HasPrefix(strings.TrimSpace(b.Text), "<") {
+		if t := strings.TrimSpace(unwrapPasted(b.Text)); b.Type == "text" && t != "" && !strings.HasPrefix(t, "<") {
 			hasText = true
 		}
 	}
@@ -229,14 +243,14 @@ func promptText(e Entry) string {
 	_ = json.Unmarshal(e.Message, &m)
 	var s string
 	if json.Unmarshal(m.Content, &s) == nil {
-		return s
+		return unwrapPasted(s)
 	}
 	var blocks []block
 	_ = json.Unmarshal(m.Content, &blocks)
 	var parts []string
 	for _, b := range blocks {
 		if b.Type == "text" {
-			parts = append(parts, b.Text)
+			parts = append(parts, unwrapPasted(b.Text))
 		}
 	}
 	return strings.Join(parts, "\n")

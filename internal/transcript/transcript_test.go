@@ -135,3 +135,18 @@ func TestParseCountsUsageOncePerMessage(t *testing.T) {
 		t.Errorf("usage = %+v, responses = %d", u, turns[0].Responses)
 	}
 }
+
+// A long prompt sent to the terminal arrives as pasted text.
+func TestParsePastedPrompt(t *testing.T) {
+	in := `{"type":"user","message":{"role":"user","content":"\n\n<pasted_content id=\"8906\">\nTask: find links.\nEnd with a short report.\n</pasted_content id=\"8906\">\n"},"origin":{"kind":"human"}}
+{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"26 links"}],"usage":{"input_tokens":1,"output_tokens":1}}}
+{"type":"system","subtype":"turn_duration","durationMs":5}
+`
+	turns, err := Parse(strings.NewReader(in))
+	if err != nil || len(turns) != 1 {
+		t.Fatalf("turns = %d, %v", len(turns), err)
+	}
+	if _, ok := FindTurn(turns, "Task: find links.\nEnd with a short report.", 1); !ok {
+		t.Errorf("prompt not matched: %q", turns[0].Prompt)
+	}
+}
