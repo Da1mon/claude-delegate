@@ -199,3 +199,7 @@ curl -fsSL https://raw.githubusercontent.com/Da1mon/claude-delegate/main/install
 На Windows: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Da1mon/claude-delegate/main/install.ps1))) -Uninstall`.
 
 Удаление показывает diff, делает резервные копии и удаляет реестр воркеров. Воркеры, которые ещё работают в Herdr, не трогаются: остановите их через `stop_worker` или `hc kill`. Можно вернуть и прежние файлы целиком из `~/.claude/backups/`. После удаления перезапустите Claude Desktop.
+
+## Лицензия
+
+[MIT](LICENSE)

@@ -198,3 +198,7 @@ curl -fsSL https://raw.githubusercontent.com/Da1mon/claude-delegate/main/install
 On Windows: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Da1mon/claude-delegate/main/install.ps1))) -Uninstall`.
 
 Uninstall shows the diff, backs the files up, and removes the worker registry. Workers still running in Herdr are not touched: stop them with `stop_worker` or `hc kill`. You can also restore whole files from `~/.claude/backups/`. Restart Claude Desktop afterwards.
+
+## License
+
+[MIT](LICENSE)
