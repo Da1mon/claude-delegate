@@ -214,9 +214,14 @@ type heredoc struct {
 	tabs  bool
 }
 
+// shellWord finds a shell in a command line: a here-document on that line
+// may be its script.
+var shellWord = regexp.MustCompile(`(^|[\s|;&(])(sh|bash|zsh|dash|ksh)(\s|$)`)
+
 // stripHeredocs removes the bodies of here-documents (<<EOF ... EOF): they
 // are data, not commands, and an apostrophe or a "> quote" in them must not
-// be read as shell.
+// be read as shell. A body on a line that runs a shell (bash <<EOF,
+// cat <<EOF | sh) is a script, and stays to be judged.
 func stripHeredocs(s string) string {
 	if !strings.Contains(s, "<<") {
 		return s
@@ -238,6 +243,17 @@ func stripHeredocs(s string) string {
 				}
 			case r == '\'' || r == '"':
 				quote = r
+			case r == '$' && j+2 < len(rs) && rs[j+1] == '(' && rs[j+2] == '(':
+				// $((1<<4)) is arithmetic, not a here-document.
+				for depth := 0; j < len(rs); j++ {
+					if rs[j] == '(' {
+						depth++
+					} else if rs[j] == ')' {
+						if depth--; depth == 0 {
+							break
+						}
+					}
+				}
 			case r == '<' && j+1 < len(rs) && rs[j+1] == '<' && (j+2 >= len(rs) || rs[j+2] != '<'):
 				j += 2
 				tabs := j < len(rs) && rs[j] == '-'
@@ -259,6 +275,9 @@ func stripHeredocs(s string) string {
 					pending = append(pending, heredoc{d.String(), tabs})
 				}
 			}
+		}
+		if shellWord.MatchString(line) {
+			continue // a script for the shell: judged with the rest
 		}
 		for _, h := range pending { // skip each body, up to its delimiter
 			for i+1 < len(lines) {
@@ -541,11 +560,15 @@ func outputFile(name string, args []string) (string, bool) {
 				return "", false
 			}
 			return args[i+1], true
-		case name == "curl" && (a == "-O" || a == "--remote-name"):
+		case name == "curl" && (a == "--remote-name" || a == "--remote-name-all" ||
+			strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "O")):
 			return ".", true
 		}
 	}
-	if name == "wget" {
+	switch {
+	case name == "wget" && !hasArg(args, "--spider"):
+		return ".", true
+	case name == "go": // go build without -o writes a main package's binary here
 		return ".", true
 	}
 	return "", false

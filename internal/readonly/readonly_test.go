@@ -72,6 +72,13 @@ func TestJudge(t *testing.T) {
 		"find . -name '*.orig' -exec rm {} \\;",
 		"perl -pi.bak -e 's/a/b/' x.txt",
 		"sed -ni 's/a/b/p' x.txt",
+		// A here-document fed to a shell is a script, and is judged.
+		"bash <<EOF\nrm -rf src\nEOF",
+		"cat <<'EOF' | sh\ntouch x\nEOF",
+		// << inside arithmetic is not a here-document.
+		"echo $((1<<4))\nrm -rf src",
+		"curl -sO https://example.com/a.tgz",
+		"go build .",
 	}
 	for _, c := range deny {
 		if Judge(c, proj, proj) == "" {
@@ -120,6 +127,9 @@ func TestJudge(t *testing.T) {
 		"curl -s https://example.com | head",
 		"wget -qO- https://example.com",
 		"sort README.md",
+		"wget --spider https://example.com",
+		"bash <<EOF\nls\nEOF",
+		"echo $((1<<4))",
 	}
 	for _, c := range allow {
 		if why := Judge(c, proj, proj); why != "" {
