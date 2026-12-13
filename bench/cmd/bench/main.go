@@ -117,6 +117,7 @@ type runConfig struct {
 	timeout                                                               time.Duration
 	seed                                                                  int64
 	claudeDir                                                             string
+	build                                                                 string
 }
 
 // Result is one run, one line of results.jsonl.
@@ -143,6 +144,8 @@ type Result struct {
 	CodeModeOn  string         `json:"worker_code_mode,omitempty"`
 	ReplCalls   int            `json:"repl_calls"`
 	MainSession string         `json:"main_session"`
+	Build       string         `json:"build"`             // commit the bench and delegate were built from
+	Blocked     int            `json:"blocked,omitempty"` // wait answers with status blocked
 }
 
 // WorkerStat is one worker of a run.
@@ -166,7 +169,7 @@ func cmdRun(args []string) error {
 	fs.StringVar(&c.model, "model", "claude-opus-5-5", "model of the main agent (orchestrator or CLI)")
 	fs.StringVar(&c.workerModel, "worker-model", "", "worker model (default: -model)")
 	fs.Int64Var(&c.seed, "seed", 42, "fixture seed")
-	fs.DurationVar(&c.timeout, "timeout", 25*time.Minute, "per-run limit")
+	fs.DurationVar(&c.timeout, "timeout", 15*time.Minute, "per-run limit")
 	fs.StringVar(&c.delegateBin, "delegate", "", "delegate binary (default: build this checkout into DIR/bin)")
 	fs.StringVar(&c.claudeBin, "claude", "claude", "claude binary")
 	fs.StringVar(&c.orchSystem, "orch-system", "desktop", "orchestrator system prompt: desktop (Desktop-like, prompts/orchestrator-system.md) or default (Claude Code's)")
@@ -245,6 +248,10 @@ func cmdRun(args []string) error {
 			return fmt.Errorf("build delegate: %v\n%s", err, b)
 		}
 	}
+	if b, err := exec.Command("git", "-C", repoRoot(), "describe", "--always", "--dirty", "--tags").Output(); err == nil {
+		c.build = strings.TrimSpace(string(b))
+	}
+	fmt.Printf("bench: build %s\n", c.build)
 	if err := writeMeta(c, *arms, *tasks, *reps); err != nil {
 		return err
 	}
@@ -326,7 +333,7 @@ func appendResult(out string, r Result) error {
 }
 
 func runOne(c runConfig, ans fixture.Answers, task string, arm bench.Arm, rep int, id string) Result {
-	r := Result{ID: id, Task: task, Arm: arm.Name, Rep: rep, Start: time.Now().UTC()}
+	r := Result{ID: id, Task: task, Arm: arm.Name, Rep: rep, Start: time.Now().UTC(), Build: c.build}
 	dir := filepath.Join(c.out, "runs", id)
 	_ = os.RemoveAll(dir)
 	repo := filepath.Join(dir, "repo")
@@ -509,10 +516,14 @@ func readTrace(path string, r *Result) {
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
 	for sc.Scan() {
 		var e struct {
-			Tool  string `json:"tool"`
-			Bytes int    `json:"result_bytes"`
+			Tool   string `json:"tool"`
+			Bytes  int    `json:"result_bytes"`
+			Status string `json:"status"`
 		}
 		if json.Unmarshal(sc.Bytes(), &e) == nil {
+			if e.Status == "blocked" {
+				r.Blocked++
+			}
 			r.MCPCalls[e.Tool]++
 			r.MCPBytes += e.Bytes
 		}
