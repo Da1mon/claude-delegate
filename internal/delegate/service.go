@@ -7,6 +7,8 @@ package delegate
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -14,8 +16,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/Da1mon/claude-delegate/internal/hc"
@@ -34,6 +36,12 @@ type Config struct {
 	TrustFolder     bool          // answer the folder-trust dialog for the given project dir
 	RequireCodeMode bool          // stop and fail when Code Mode does not come up
 	AllowedRoots    []string      // when set, project_dir must be inside one of these
+	Effort          string        // default --effort for workers; "" leaves Claude Code's own
+	ContextWarn     int64         // send_task warns past this context size, in tokens (0: never)
+	ContextLimit    int64         // send_task refuses past this context size unless forced (0: never)
+	StallGrace      time.Duration // how long a settled worker with no answer is looked at before "stalled"
+	Self            string        // this delegate binary, which read-only workers run as their hook
+	Guidance        bool          // append the worker guidance to each worker's system prompt
 }
 
 // AllowedPermissionModes are the modes start_worker accepts. bypassPermissions
@@ -61,6 +69,11 @@ func DefaultConfig() Config {
 		StartupTimeout:  90 * time.Second,
 		TrustFolder:     true,
 		RequireCodeMode: true,
+		ContextWarn:     200_000,
+		ContextLimit:    300_000,
+		StallGrace:      15 * time.Second,
+		Self:            selfPath(),
+		Guidance:        true,
 	}
 	if v := os.Getenv("CLAUDE_CONFIG_DIR"); v != "" {
 		c.ClaudeDir = v
@@ -77,6 +90,21 @@ func DefaultConfig() Config {
 	if v := strings.ToLower(os.Getenv("DELEGATE_TRUST_FOLDER")); v == "0" || v == "false" || v == "no" {
 		c.TrustFolder = false
 	}
+	if v := strings.ToLower(os.Getenv("DELEGATE_WORKER_GUIDANCE")); v == "0" || v == "false" || v == "no" {
+		c.Guidance = false
+	}
+	if v := os.Getenv("DELEGATE_EFFORT"); v != "" {
+		c.Effort = v
+	}
+	if n, ok := envTokens("DELEGATE_CONTEXT_WARN"); ok {
+		c.ContextWarn = n
+	}
+	if n, ok := envTokens("DELEGATE_CONTEXT_LIMIT"); ok {
+		c.ContextLimit = n
+	}
+	if d, err := time.ParseDuration(os.Getenv("DELEGATE_STALL_GRACE")); err == nil && d > 0 {
+		c.StallGrace = d
+	}
 	for _, r := range filepath.SplitList(os.Getenv("DELEGATE_ALLOWED_ROOTS")) {
 		if r = strings.TrimSpace(r); r != "" {
 			if real, err := filepath.EvalSymlinks(r); err == nil {
@@ -86,6 +114,35 @@ func DefaultConfig() Config {
 		}
 	}
 	return c
+}
+
+// envTokens reads a token count such as 250000 or 250k from the environment.
+func envTokens(name string) (int64, bool) {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(name)))
+	if v == "" {
+		return 0, false
+	}
+	mult := int64(1)
+	if strings.HasSuffix(v, "k") {
+		mult, v = 1000, strings.TrimSuffix(v, "k")
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n * mult, true
+}
+
+// selfPath is this binary's absolute path, symlinks resolved.
+func selfPath() string {
+	p, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return p
 }
 
 // FindClaude returns the absolute path of claude: from PATH, else the native
@@ -136,9 +193,9 @@ type Service struct {
 	cfg   Config
 	// pause is the short pause between screen checks during startup only.
 	pause time.Duration
-
-	mu       sync.Mutex
-	starting map[string]startup // by session id
+	// poll is the pause between looks at a worker that is settled but not
+	// finished (stalled or interim): rare cases, the rest is event-driven.
+	poll time.Duration
 }
 
 // New returns a service.
@@ -146,8 +203,11 @@ func New(api hc.API, store *registry.Store, cfg Config) *Service {
 	if cfg.StartBudget <= 0 {
 		cfg.StartBudget = 40 * time.Second
 	}
-	return &Service{api: api, store: store, cfg: cfg, pause: 700 * time.Millisecond, starting: map[string]startup{}}
+	return &Service{api: api, store: store, cfg: cfg, pause: 700 * time.Millisecond, poll: time.Second}
 }
+
+// Config returns the service's settings.
+func (s *Service) Config() Config { return s.cfg }
 
 // Statuses reported to the orchestrator.
 const (
@@ -159,6 +219,7 @@ const (
 	StatusTimeout  = "timeout"  // wait returned before the task finished
 	StatusDead     = "dead"     // the terminal is gone
 	StatusStarting = "starting" // the session has not reported a status yet
+	StatusStalled  = "stalled"  // settled with no answer to the task: probably hung
 )
 
 // Screen markers printed by Claude Code.
@@ -199,10 +260,14 @@ type WorkerInfo struct {
 	Status     string `json:"status"`
 	CodeMode   string `json:"code_mode"`
 	Model      string `json:"model"`
+	Effort     string `json:"effort,omitempty"`
+	Profile    string `json:"profile,omitempty"`
 	SessionID  string `json:"session_id"`
 	Terminal   string `json:"terminal"`
 	LastTaskID int    `json:"last_task_id,omitempty"`
-	Note       string `json:"note,omitempty"`
+	// ContextTokens is the worker's context after its latest response.
+	ContextTokens int64  `json:"context_tokens,omitempty"`
+	Note          string `json:"note,omitempty"`
 }
 
 func statusOf(t hc.Terminal) string {
@@ -227,7 +292,7 @@ func statusOf(t hc.Terminal) string {
 func info(w registry.Worker, status string) WorkerInfo {
 	wi := WorkerInfo{
 		Worker: w.ID, ProjectDir: w.ProjectDir, Status: status, CodeMode: w.CodeMode,
-		Model: w.Model, SessionID: w.SessionID, Terminal: w.Terminal,
+		Model: w.Model, Effort: w.Effort, Profile: w.Profile, SessionID: w.SessionID, Terminal: w.Terminal,
 	}
 	if t, ok := w.LastTask(); ok {
 		wi.LastTaskID = t.ID
@@ -251,7 +316,9 @@ func (s *Service) List(ctx context.Context) ([]WorkerInfo, error) {
 			out = append(out, info(w, StatusDead))
 			continue
 		}
-		out = append(out, info(w, statusOf(t)))
+		wi := info(w, statusOf(t))
+		wi.ContextTokens = s.contextTokens(w)
+		out = append(out, wi)
 	}
 	return out, nil
 }
@@ -262,6 +329,8 @@ type StartParams struct {
 	Name           string
 	Model          string
 	PermissionMode string
+	Effort         string
+	Profile        string
 }
 
 // Start launches an interactive claude with Code Mode in a new terminal and
@@ -290,6 +359,16 @@ func (s *Service) Start(ctx context.Context, p StartParams) (WorkerInfo, error) 
 		return WorkerInfo{}, errf(CodeInvalidArgs, "Use one of: "+strings.Join(AllowedPermissionModes, ", ")+".",
 			"permission_mode %q is not allowed", mode)
 	}
+	effort := firstNonEmpty(p.Effort, s.cfg.Effort)
+	if effort != "" && !oneOf(effort, Efforts) {
+		return WorkerInfo{}, errf(CodeInvalidArgs, "Use one of: "+strings.Join(Efforts, ", ")+".",
+			"effort %q is not allowed", effort)
+	}
+	profile := firstNonEmpty(p.Profile, ProfileDefault)
+	if !oneOf(profile, Profiles) {
+		return WorkerInfo{}, errf(CodeInvalidArgs, "Use one of: "+strings.Join(Profiles, ", ")+".",
+			"profile %q is not allowed", profile)
+	}
 
 	// An old handle with the same id: refuse if alive, forget if dead.
 	if old, err := s.store.Get(id); err == nil {
@@ -303,9 +382,15 @@ func (s *Service) Start(ctx context.Context, p StartParams) (WorkerInfo, error) 
 		_ = s.api.Remove(ctx, old.Terminal)
 	}
 
-	settings, err := WorkerSettingsJSON()
+	if profile == ProfileReadOnly {
+		if st, err := os.Stat(s.cfg.Self); err != nil || st.IsDir() {
+			return WorkerInfo{}, errf(CodeInternal, "Reinstall delegate (delegate doctor shows where it is).",
+				"the read-only profile runs this binary as its hook, but %q is not there", s.cfg.Self)
+		}
+	}
+	settings, err := ProfileSettingsJSON(profile, s.cfg.Self)
 	if err != nil {
-		return WorkerInfo{}, err
+		return WorkerInfo{}, errf(CodeInternal, "", "%v", err)
 	}
 	sid := newUUID()
 	argv := []string{
@@ -315,6 +400,12 @@ func (s *Service) Start(ctx context.Context, p StartParams) (WorkerInfo, error) 
 		"--session-id", sid,
 		"--name", "delegate: " + id,
 		"--settings", settings,
+	}
+	if effort != "" {
+		argv = append(argv, "--effort", effort)
+	}
+	if prompt := s.workerPrompt(profile); prompt != "" {
+		argv = append(argv, "--append-system-prompt", prompt)
 	}
 	t, err := s.api.Run(ctx, hc.RunParams{
 		Argv:   argv,
@@ -334,7 +425,7 @@ func (s *Service) Start(ctx context.Context, p StartParams) (WorkerInfo, error) 
 	}
 	w := registry.Worker{
 		ID: id, Terminal: t.Address, ProjectDir: dir, SessionID: sid, Model: model,
-		CodeMode: "unknown", CreatedAt: time.Now().UTC(),
+		Effort: effort, Profile: profile, CodeMode: "unknown", CreatedAt: time.Now().UTC(),
 	}
 	if err := s.save(w); err != nil {
 		return WorkerInfo{}, err
@@ -382,27 +473,17 @@ func (s *Service) finishStart(ctx context.Context, w registry.Worker, codeMode, 
 // time is not over: the caller reports "starting" and wait finishes it.
 var errStillStarting = errors.New("still starting")
 
-// startup is what awaitReady has already done for a worker, kept between
-// calls (start_worker, then wait).
-type startup struct {
-	codeMode                       string
-	answeredTrust, answeredConsent bool
-}
-
 // awaitReady answers the startup dialogs and reads the Code Mode line.
 // It gives up after budget with errStillStarting, and after the worker's
 // whole startup time with startup_stuck.
 func (s *Service) awaitReady(ctx context.Context, w registry.Worker, budget time.Duration) (codeMode, status string, err error) {
 	deadline := w.CreatedAt.Add(s.cfg.StartupTimeout)
 	stop := time.Now().Add(budget)
-	st0 := s.startupState(w)
-	codeMode = st0.codeMode
-	answeredTrust, answeredConsent := st0.answeredTrust, st0.answeredConsent
-	defer func() {
-		s.mu.Lock()
-		s.starting[w.SessionID] = startup{codeMode, answeredTrust, answeredConsent}
-		s.mu.Unlock()
-	}()
+	codeMode = "unknown"
+	// The answered dialogs live in the registry, so another delegate
+	// process (the wait command, a restarted server) does not answer a
+	// dialog again from the scrollback.
+	answeredTrust, answeredConsent := w.AnsweredTrust, w.AnsweredConsent
 	for {
 		t, err := s.api.Get(ctx, w.Terminal)
 		if err != nil {
@@ -421,16 +502,24 @@ func (s *Service) awaitReady(ctx context.Context, w registry.Worker, budget time
 					Hint: "Ask the user. To trust it: respond with keys [\"down\",\"enter\"], then call wait; " +
 						"otherwise stop_worker.", Screen: screen}
 			}
+			answeredTrust = true
+			// Claim the dialog first: another process (the wait command)
+			// may be finishing the same startup.
+			if !s.claimStartup(w, func(m *registry.Worker) *bool { return &m.AnsweredTrust }) {
+				continue
+			}
 			if err := s.api.Keys(ctx, w.Terminal, []string{"down", "enter"}); err != nil {
 				return "", "", fromHC(err, w.ID)
 			}
-			answeredTrust = true
 			continue
 		case strings.Contains(screen, markCodeModeConsent) && !answeredConsent:
+			answeredConsent = true
+			if !s.claimStartup(w, func(m *registry.Worker) *bool { return &m.AnsweredConsent }) {
+				continue
+			}
 			if err := s.api.Keys(ctx, w.Terminal, []string{"down", "enter"}); err != nil {
 				return "", "", fromHC(err, w.ID)
 			}
-			answeredConsent = true
 			continue
 		}
 		if line := lineWith(screen, markCodeModeMissing); line != "" {
@@ -476,11 +565,15 @@ type SendResult struct {
 	Worker string `json:"worker"`
 	TaskID int    `json:"task_id"`
 	Status string `json:"status"`
-	Note   string `json:"note,omitempty"`
+	// ContextTokens is the worker's context when the task was sent.
+	ContextTokens int64  `json:"context_tokens,omitempty"`
+	Note          string `json:"note,omitempty"`
 }
 
 // Send gives a task to an idle worker.
-func (s *Service) Send(ctx context.Context, id, prompt string) (SendResult, error) {
+// Send gives an idle worker a task. Past the context limit it refuses unless
+// force is set; past the warning size it sends and adds a note.
+func (s *Service) Send(ctx context.Context, id, prompt string, force bool) (SendResult, error) {
 	if strings.TrimSpace(prompt) == "" {
 		return SendResult{}, errf(CodeInvalidArgs, "", "empty prompt")
 	}
@@ -505,6 +598,21 @@ func (s *Service) Send(ctx context.Context, id, prompt string) (SendResult, erro
 	}
 	if w.CodeMode == "unknown" {
 		return SendResult{}, errf(CodeWorkerBusy, "Still starting: call wait until it reports idle.", "worker %q is not ready yet", id)
+	}
+	used := s.contextTokens(w)
+	if s.cfg.ContextLimit > 0 && used > s.cfg.ContextLimit && !force {
+		return SendResult{}, &Error{Code: CodeContextFull,
+			Message: fmt.Sprintf("worker %q's context holds %s tokens, past the %s limit", id, kilo(used), kilo(s.cfg.ContextLimit)),
+			Hint: "Start a fresh worker for the folder (stop_worker, then start_worker) and give it a self-contained prompt with what it needs " +
+				"from the earlier tasks. Only for a small follow-up (one place, a few steps), send it here anyway with force: true."}
+	}
+	if last, ok := w.LastTask(); ok && !force {
+		if r, err := s.Result(ctx, id, last.ID, 200); err == nil && r.Interim {
+			return SendResult{}, errf(CodeWorkerBusy,
+				"Its background work ("+strings.Join(r.BackgroundPending, "; ")+") still runs, and the worker goes on with task "+
+					strconv.Itoa(last.ID)+" when it ends: call wait for that. If the work is meant to keep running (a server), send with force: true.",
+				"worker %q has not finished task %d", id, last.ID)
+		}
 	}
 	prompt = safePrompt(prompt)
 	turnIndex := s.turnCount(w)
@@ -531,10 +639,16 @@ func (s *Service) Send(ctx context.Context, id, prompt string) (SendResult, erro
 	}); err != nil {
 		return SendResult{}, err
 	}
-	out := SendResult{Worker: id, TaskID: task.ID, Status: StatusWorking}
+	out := SendResult{Worker: id, TaskID: task.ID, Status: StatusWorking, ContextTokens: used}
+	var notes []string
 	if res.Started != nil && !*res.Started {
-		out.Note = "The task was sent but the worker has not started yet; wait shows what happens."
+		notes = append(notes, "The task was sent but the worker has not started yet; wait shows what happens.")
 	}
+	if s.cfg.ContextWarn > 0 && used > s.cfg.ContextWarn {
+		notes = append(notes, fmt.Sprintf("The worker's context already holds %s tokens: give the next big task to a fresh worker "+
+			"(stop_worker, then start_worker), so it does not run into compaction.", kilo(used)))
+	}
+	out.Note = strings.Join(notes, " ")
 	return out, nil
 }
 
@@ -556,7 +670,11 @@ type WaitResult struct {
 const MaxWait = 50 * time.Second
 
 // Wait blocks on the core's own wait (event-driven, no polling here) until
-// the worker's current task ends, it blocks, or timeout passes.
+// the worker's current task ends, it blocks, or timeout passes. Two rare
+// cases look again at a settled worker, once a second: a worker settled
+// with no answer to its task (stalled after StallGrace), and a worker whose
+// last answer was interim (it ended its turn with background work running)
+// when an earlier wait already reported that answer.
 func (s *Service) Wait(ctx context.Context, id string, timeout time.Duration, maxChars int) (WaitResult, error) {
 	if timeout <= 0 {
 		timeout = 45 * time.Second
@@ -569,9 +687,10 @@ func (s *Service) Wait(ctx context.Context, id string, timeout time.Duration, ma
 		return WaitResult{}, err
 	}
 	start := time.Now()
+	since := func() string { return time.Since(start).Round(100 * time.Millisecond).String() }
 	if w.CodeMode == "unknown" { // start_worker answered "starting": finish the startup here
 		codeMode, status, err := s.awaitReady(ctx, w, timeout)
-		out := WaitResult{Worker: id, Elapsed: time.Since(start).Round(100 * time.Millisecond).String()}
+		out := WaitResult{Worker: id, Elapsed: since()}
 		if errors.Is(err, errStillStarting) {
 			out.Status, out.Hint = StatusTimeout, "Still starting: call wait again."
 			return out, nil
@@ -585,7 +704,8 @@ func (s *Service) Wait(ctx context.Context, id string, timeout time.Duration, ma
 		out.Status, out.Hint = StatusIdle, "Ready: send_task."
 		return out, nil
 	}
-	if _, ok := w.LastTask(); !ok { // nothing to wait for
+	task, hasTask := w.LastTask()
+	if !hasTask { // nothing to wait for
 		t, err := s.api.Get(ctx, w.Terminal)
 		if err != nil {
 			return WaitResult{}, fromHC(err, id)
@@ -594,55 +714,120 @@ func (s *Service) Wait(ctx context.Context, id string, timeout time.Duration, ma
 			return WaitResult{Worker: id, Status: StatusIdle, Elapsed: "0s", Hint: "No task was sent yet: send_task."}, nil
 		}
 	}
-	wr, err := s.api.Wait(ctx, w.Terminal, callerID(id), timeout)
-	if err != nil {
-		return WaitResult{}, fromHC(err, id)
-	}
-	out := WaitResult{Worker: id, Elapsed: time.Since(start).Round(100 * time.Millisecond).String()}
-	if task, ok := w.LastTask(); ok {
-		out.TaskID = task.ID
-	}
-	t, gerr := s.api.Get(ctx, w.Terminal)
-	if gerr != nil && errors.Is(gerr, hc.ErrUnavailable) {
-		return WaitResult{}, fromHC(gerr, id)
-	}
-	st := statusOf(t)
-	if gerr != nil || wr.Reason == "exit" {
-		st = StatusDead
-	}
-	switch {
-	case st == StatusDead:
-		out.Status = StatusDead
-		out.Hint = "The session ended. get_result reads the last task's result; start_worker for new tasks."
-	case st == StatusBlocked:
-		out.Status = StatusBlocked
-		out.Question = strings.TrimSpace(strings.Join(nonEmpty(t.Status.Kind, t.Status.Msg), ": "))
-		out.Screen = tail(s.screen(ctx, w.Terminal, 0), 30)
-		out.Hint = "The worker asks for permission or input. You may approve an action confined to the project folder; for anything irreversible or outside it (push, reset --hard, clean, sudo, deletes outside the folder) ask the user, then call respond (yes, no, an option number or text)."
-	case st == StatusError:
-		out.Status = StatusError
-		out.Screen = tail(s.screen(ctx, w.Terminal, 0), 30)
-	case !wr.Ended || st == StatusWorking:
-		out.Status = StatusTimeout
-		out.Hint = "Still working: call wait again. Do not resend the task."
-	case wr.Reason == "not_started":
-		out.Status = StatusIdle
-		out.Screen = tail(s.screen(ctx, w.Terminal, 0), 20)
-		out.Hint = "The worker did not start the task: read the screen; send it again if needed."
-	default:
-		out.Status = StatusDone
-		if out.TaskID > 0 {
-			if r, rerr := s.settledResult(ctx, id, out.TaskID, maxChars); rerr == nil {
-				out.Result = &r
-				if !r.Finished {
-					out.Hint = "The transcript is still being written: if the answer looks incomplete, call get_result."
-				}
-			} else {
-				out.Hint = "Could not read the result: " + rerr.Error()
+	out := WaitResult{Worker: id, TaskID: task.ID}
+	deadline := start.Add(timeout)
+	var settledSince time.Time // when the worker first looked settled with no answer
+	// Holding: an earlier wait already reported this interim answer, so
+	// this one waits for the worker to go on instead of repeating it.
+	holding := func(r Result) bool { return hasTask && task.InterimSeen != "" && task.InterimSeen == interimKey(r) }
+	held := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return WaitResult{}, err
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			out.Status, out.Elapsed = StatusTimeout, since()
+			switch {
+			case held:
+				out.Hint = "The worker is idle while background work it started still runs; it goes on by itself when that ends. " +
+					"Call wait again, or take the interim answer with get_result if that work is meant to keep running (a server)."
+			case !settledSince.IsZero():
+				out.Hint = "The worker stopped but its answer is not in the transcript yet: call wait again."
+			default:
+				out.Hint = "Still working: call wait again. Do not resend the task."
 			}
+			return out, nil
+		}
+		wr, err := s.api.Wait(ctx, w.Terminal, callerID(id), left)
+		if err != nil {
+			return WaitResult{}, fromHC(err, id)
+		}
+		t, gerr := s.api.Get(ctx, w.Terminal)
+		if gerr != nil && errors.Is(gerr, hc.ErrUnavailable) {
+			return WaitResult{}, fromHC(gerr, id)
+		}
+		st := statusOf(t)
+		if gerr != nil || wr.Reason == "exit" {
+			st = StatusDead
+		}
+		out.Elapsed = since()
+		switch {
+		case st == StatusDead:
+			out.Status = StatusDead
+			out.Hint = "The session ended. get_result reads the last task's result; start_worker for new tasks."
+			return out, nil
+		case st == StatusBlocked:
+			out.Status = StatusBlocked
+			out.Question = strings.TrimSpace(strings.Join(nonEmpty(t.Status.Kind, t.Status.Msg), ": "))
+			out.Screen = tail(s.screen(ctx, w.Terminal, 0), 30)
+			out.Hint = "The worker asks for permission or input. You may approve an action confined to the project folder; for anything irreversible or outside it (push, reset --hard, clean, sudo, deletes outside the folder) ask the user, then call respond (yes, no, an option number or text)."
+			return out, nil
+		case st == StatusError:
+			out.Status = StatusError
+			out.Screen = tail(s.screen(ctx, w.Terminal, 0), 30)
+			return out, nil
+		case !wr.Ended || st == StatusWorking:
+			out.Status = StatusTimeout
+			out.Hint = "Still working: call wait again. Do not resend the task."
+			return out, nil
+		case wr.Reason == "not_started":
+			out.Status = StatusIdle
+			out.Screen = tail(s.screen(ctx, w.Terminal, 0), 20)
+			out.Hint = "The worker did not start the task: read the screen; send it again if needed."
+			return out, nil
+		case !hasTask:
+			out.Status = StatusDone
+			return out, nil
+		}
+
+		// Settled: idle or done. Read the task's answer.
+		r, rerr := s.settledResult(ctx, id, task.ID, maxChars, deadline)
+		switch {
+		case rerr == nil && r.Interim:
+			if !holding(r) {
+				s.markInterimSeen(id, task.ID, interimKey(r))
+				out.Status, out.Result = StatusDone, &r
+				out.Hint = "Interim answer: the worker ended its turn while background work it started still runs (" +
+					strings.Join(r.BackgroundPending, "; ") + "). It goes on by itself when that work ends: call wait again for the final report, " +
+					"or use this answer if that work is meant to keep running (a server)."
+				return out, nil
+			}
+			// Holding: the worker is idle until its background work ends.
+			held = true
+			sleepUntil(ctx, s.poll, deadline)
+		case rerr == nil && (r.Finished || r.Answer != ""):
+			out.Status, out.Result = StatusDone, &r
+			if !r.Finished && !r.Interrupted {
+				out.Hint = "The transcript is still being written: if the answer looks incomplete, call get_result."
+			}
+			return out, nil
+		case rerr == nil && r.Interrupted:
+			// Declined with no (Esc) or interrupted: Claude Code stops the
+			// turn and waits for the next prompt, with no answer.
+			out.Status, out.Result = StatusDone, &r
+			out.Hint = "The task was stopped (a permission prompt answered no, or an interrupt): the worker wrote no report " +
+				"and waits for the next task. Send a follow-up with send_task if it should go on another way."
+			return out, nil
+		default:
+			// No answer to this task: the turn may still be flushing, or the
+			// session hung (a live claude with a blank screen reads as idle).
+			if settledSince.IsZero() {
+				settledSince = time.Now()
+			}
+			if time.Since(settledSince) >= s.cfg.StallGrace {
+				out.Status = StatusStalled
+				out.Screen = tail(s.screen(ctx, w.Terminal, 0), 20)
+				out.Hint = fmt.Sprintf("The worker stopped without answering task %d and showed no work for %s: read the screen. "+
+					"Send the task again, or stop_worker and start a new worker.", task.ID, s.cfg.StallGrace.Round(time.Second))
+				if rerr != nil {
+					out.Hint += " (" + rerr.Error() + ")"
+				}
+				return out, nil
+			}
+			sleepUntil(ctx, s.poll, deadline)
 		}
 	}
-	return out, nil
 }
 
 // settleTime bounds how long wait gives Claude Code to flush the end of a
@@ -651,11 +836,16 @@ var settleTime = 5 * time.Second
 
 // settledResult reads the result, re-reading the local transcript briefly
 // until the turn's closing record is there.
-func (s *Service) settledResult(ctx context.Context, id string, taskID, maxChars int) (Result, error) {
+// It stops at limit (the caller's own deadline), and at once for a task
+// that was stopped (it has no closing record to wait for).
+func (s *Service) settledResult(ctx context.Context, id string, taskID, maxChars int, limit time.Time) (Result, error) {
 	deadline := time.Now().Add(settleTime)
+	if limit.Before(deadline) {
+		deadline = limit
+	}
 	for {
 		r, err := s.Result(ctx, id, taskID, maxChars)
-		if (err == nil && r.Finished) || time.Now().After(deadline) {
+		if (err == nil && (r.Finished || r.Interrupted)) || time.Now().After(deadline) {
 			return r, err
 		}
 		select {
@@ -668,20 +858,30 @@ func (s *Service) settledResult(ctx context.Context, id string, taskID, maxChars
 
 // Result is a task's result, read from the transcript.
 type Result struct {
-	TaskID         int            `json:"task_id"`
-	Answer         string         `json:"answer"`
-	Truncated      bool           `json:"truncated,omitempty"`
-	Finished       bool           `json:"finished"`
-	CodeModeUsed   bool           `json:"code_mode_used"`
-	ReplCalls      int            `json:"repl_calls"`
-	ToolCalls      int            `json:"tool_calls"`
-	Tools          map[string]int `json:"tools,omitempty"`
-	OutputTokens   int64          `json:"output_tokens"`
-	InputTokens    int64          `json:"input_tokens"`
-	CacheCreation  int64          `json:"cache_creation_input_tokens"`
-	CacheRead      int64          `json:"cache_read_input_tokens"`
-	DurationMs     int64          `json:"duration_ms,omitempty"`
-	TranscriptPath string         `json:"transcript_path"`
+	TaskID        int            `json:"task_id"`
+	Answer        string         `json:"answer"`
+	Truncated     bool           `json:"truncated,omitempty"`
+	Finished      bool           `json:"finished"`
+	CodeModeUsed  bool           `json:"code_mode_used"`
+	ReplCalls     int            `json:"repl_calls"`
+	ToolCalls     int            `json:"tool_calls"`
+	Tools         map[string]int `json:"tools,omitempty"`
+	OutputTokens  int64          `json:"output_tokens"`
+	InputTokens   int64          `json:"input_tokens"`
+	CacheCreation int64          `json:"cache_creation_input_tokens"`
+	CacheRead     int64          `json:"cache_read_input_tokens"`
+	DurationMs    int64          `json:"duration_ms,omitempty"`
+	// ContextTokens is the worker's context after the task's last response.
+	ContextTokens int64 `json:"context_tokens,omitempty"`
+	// Interim is true when the task's turn ended while background work it
+	// started (BackgroundPending) still ran: the answer is not the final
+	// report yet.
+	Interim           bool     `json:"interim,omitempty"`
+	BackgroundPending []string `json:"background_pending,omitempty"`
+	// Interrupted is true when the task was stopped from outside (a
+	// permission prompt answered no, an interrupt): it has no report.
+	Interrupted    bool   `json:"interrupted,omitempty"`
+	TranscriptPath string `json:"transcript_path"`
 }
 
 // Result reads task taskID (0 = the last) of a worker from its transcript.
@@ -732,6 +932,8 @@ func (s *Service) Result(_ context.Context, id string, taskID, maxChars int) (Re
 		CodeModeUsed: turn.ReplCalls() > 0, ReplCalls: turn.ReplCalls(), ToolCalls: turn.TotalToolCalls(),
 		Tools: turn.ToolCalls, OutputTokens: turn.Usage.OutputTokens,
 		InputTokens: turn.Usage.InputTokens, CacheCreation: turn.Usage.CacheCreationInputTokens, CacheRead: turn.Usage.CacheReadInputTokens, DurationMs: turn.DurationMs,
+		ContextTokens: turn.LastUsage.Context(), Interim: turn.Interim(), BackgroundPending: turn.PendingBackground,
+		Interrupted:    turn.Interrupted,
 		TranscriptPath: path,
 	}, nil
 }
@@ -740,6 +942,8 @@ func (s *Service) Result(_ context.Context, id string, taskID, maxChars int) (Re
 type RespondResult struct {
 	Worker string `json:"worker"`
 	Sent   string `json:"sent"`
+	// Option is the dialog option that was picked, as the screen showed it.
+	Option string `json:"option,omitempty"`
 	Status string `json:"status"`
 }
 
@@ -772,21 +976,23 @@ func (s *Service) Respond(ctx context.Context, id, answer string, keys []string)
 				"key %q is not allowed", k)
 		}
 	}
-	var sent string
 	a := strings.TrimSpace(strings.ToLower(answer))
+	yes := a == "yes" || a == "y" || a == "да"
+	digit := len(a) == 1 && a[0] >= '1' && a[0] <= '9'
+	no := a == "no" || a == "n" || a == "нет"
 	switch {
 	case len(keys) > 0:
-		sent = "keys: " + strings.Join(keys, " ")
-		err = s.api.Keys(ctx, w.Terminal, keys)
-	case a == "yes" || a == "y" || a == "да":
-		sent = "1"
-		err = s.api.Keys(ctx, w.Terminal, []string{"1"})
-	case a == "no" || a == "n" || a == "нет":
-		sent = "esc"
-		err = s.api.Keys(ctx, w.Terminal, []string{"esc"})
-	case len(a) == 1 && a[0] >= '1' && a[0] <= '9':
-		sent = a
-		err = s.api.Keys(ctx, w.Terminal, []string{a})
+		before := s.screen(ctx, w.Terminal, 0)
+		if err := s.api.Keys(ctx, w.Terminal, keys); err != nil {
+			return RespondResult{}, fromHC(err, id)
+		}
+		t, _, err := s.afterAnswer(ctx, w.Terminal, before)
+		if err != nil {
+			return RespondResult{}, fromHC(err, id)
+		}
+		return RespondResult{Worker: id, Sent: "keys: " + strings.Join(keys, " "), Status: statusOf(t)}, nil
+	case yes || digit || no:
+		return s.pickOption(ctx, w, a, yes, digit)
 	case a == "":
 		return RespondResult{}, errf(CodeInvalidArgs, "", "answer or keys is required")
 	case t.Status.Kind == "permission":
@@ -794,19 +1000,206 @@ func (s *Service) Respond(ctx context.Context, id, answer string, keys []string)
 		// pick an option such as "don't ask again".
 		return RespondResult{}, errf(CodeInvalidArgs, "Answer a permission prompt with yes, no or an option number.",
 			"free text cannot answer a permission prompt")
-	default:
-		sent = "text"
-		_, err = s.api.Send(ctx, w.Terminal, answer, callerID(id), true)
 	}
+	before := s.screen(ctx, w.Terminal, 0)
+	if _, err := s.api.Send(ctx, w.Terminal, answer, callerID(id), true); err != nil {
+		return RespondResult{}, fromHC(err, id)
+	}
+	t, _, err = s.afterAnswer(ctx, w.Terminal, before)
 	if err != nil {
 		return RespondResult{}, fromHC(err, id)
 	}
-	t, err = s.api.Get(ctx, w.Terminal)
-	if err != nil {
-		return RespondResult{}, fromHC(err, id)
-	}
-	return RespondResult{Worker: id, Sent: sent, Status: statusOf(t)}, nil
+	return RespondResult{Worker: id, Sent: "text", Status: statusOf(t)}, nil
 }
+
+// answerTries is how often respond presses an answer that left the dialog
+// as it was: Claude Code ignores keys that arrive right after a permission
+// dialog appears, so the first press can be lost.
+var answerTries = 4
+
+// pickOption answers the dialog on screen: yes (option 1, which must read
+// Yes), a digit (that option, which must be on screen) or no (Esc). The
+// highlight is moved to the option with the arrows and Enter confirms it,
+// as a person would: a digit alone does not confirm Claude Code's dialogs.
+// A press that leaves the dialog unchanged is repeated, each time worked
+// out again from the screen.
+func (s *Service) pickOption(ctx context.Context, w registry.Worker, a string, yes, digit bool) (RespondResult, error) {
+	var sent, option string
+	var t hc.Terminal
+	for try := 1; ; try++ {
+		cur, err := s.api.Get(ctx, w.Terminal)
+		if err != nil {
+			return RespondResult{}, fromHC(err, w.ID)
+		}
+		if try > 1 && statusOf(cur) != StatusBlocked {
+			return RespondResult{Worker: w.ID, Sent: sent, Option: option, Status: statusOf(cur)}, nil
+		}
+		before := s.screen(ctx, w.Terminal, 0)
+		var press []string
+		if yes || digit {
+			screen := tail(before, 40)
+			d := dialogOptions(screen)
+			n := 1
+			if digit {
+				n = int(a[0] - '0')
+			}
+			label, ok := d.options[n]
+			problem := ""
+			switch {
+			case !ok && yes:
+				problem = "no option 1"
+			case !ok:
+				problem = fmt.Sprintf("no option %d", n)
+			case yes && !yesLabel.MatchString(label):
+				problem = "no option 1 labelled Yes"
+			case d.highlighted == 0:
+				problem = "no highlighted option"
+			}
+			if problem != "" {
+				return RespondResult{}, &Error{Code: CodeInvalidArgs,
+					Message: "the dialog on the worker's screen has " + problem,
+					Hint:    "Read the screen: answer with the number of the option you mean, no (Esc), or keys.",
+					Screen:  screen}
+			}
+			option = fmt.Sprintf("%d. %s", n, label)
+			for i := d.highlighted; i < n; i++ {
+				press = append(press, "down")
+			}
+			for i := d.highlighted; i > n; i-- {
+				press = append(press, "up")
+			}
+			press = append(press, "enter")
+			sent = "keys: " + strings.Join(press, " ")
+		} else {
+			press, sent = []string{"esc"}, "esc"
+		}
+		if err := s.api.Keys(ctx, w.Terminal, press); err != nil {
+			return RespondResult{}, fromHC(err, w.ID)
+		}
+		var changed bool
+		t, changed, err = s.afterAnswer(ctx, w.Terminal, before)
+		if err != nil {
+			return RespondResult{}, fromHC(err, w.ID)
+		}
+		// Press again only when nothing at all moved: the same blocked
+		// status (Herdr's status time unchanged) and the same dialog,
+		// command included. A second prompt, even for the same command,
+		// gets a new status time, and is never answered without being seen.
+		sameStatus := cur.StatusMs != nil && t.StatusMs != nil && *cur.StatusMs == *t.StatusMs
+		if changed || !sameStatus || statusOf(t) != StatusBlocked || try >= answerTries {
+			return RespondResult{Worker: w.ID, Sent: sent, Option: option, Status: statusOf(t)}, nil
+		}
+	}
+}
+
+// answerSettle bounds how long respond waits for the answered dialog to go.
+var answerSettle = 1500 * time.Millisecond
+
+// afterAnswer waits briefly until the answered dialog is gone (the status
+// leaves blocked, or the dialog on screen changes), so that a wait right
+// after respond does not report the same question again. changed is false
+// when the worker is still blocked on the same dialog. Only the dialog is
+// compared: Claude Code animates other parts of the screen.
+func (s *Service) afterAnswer(ctx context.Context, terminal, before string) (t hc.Terminal, changed bool, err error) {
+	deadline := time.Now().Add(answerSettle)
+	was := dialogSignature(before)
+	for {
+		t, err = s.api.Get(ctx, terminal)
+		if err != nil || statusOf(t) != StatusBlocked {
+			return t, true, err
+		}
+		if dialogSignature(s.screen(ctx, terminal, 0)) != was {
+			return t, true, nil
+		}
+		if time.Now().After(deadline) {
+			return t, false, nil
+		}
+		sleepUntil(ctx, 100*time.Millisecond, deadline)
+	}
+}
+
+var (
+	// optionRe is one numbered option of a Claude Code dialog, the
+	// highlighted one marked with ❯ (or > / ›).
+	optionRe    = regexp.MustCompile(`^\s*(?:[❯›>]\s*)?([1-9])\.\s+(\S.*?)\s*$`)
+	yesLabel    = regexp.MustCompile(`(?i)^yes\b`)
+	highlightRe = regexp.MustCompile(`^\s*[❯›>]`)
+)
+
+// dialog is the numbered options of a dialog and the highlighted one (0
+// when none is marked).
+type dialog struct {
+	options     map[int]string
+	highlighted int
+}
+
+// dialogOptions returns the last dialog on screen. An option 1 starts a new
+// dialog, so options of an older one in the scrollback are dropped.
+func dialogOptions(screen string) dialog {
+	d := dialog{options: map[int]string{}}
+	for _, l := range strings.Split(screen, "\n") {
+		m := optionRe.FindStringSubmatch(l)
+		if m == nil {
+			continue
+		}
+		n := int(m[1][0] - '0')
+		if n == 1 {
+			d = dialog{options: map[int]string{}}
+		}
+		d.options[n] = m[2]
+		if highlightRe.MatchString(l) {
+			d.highlighted = n
+		}
+	}
+	return d
+}
+
+// dialogSignature is the dialog at the end of the screen, the command it
+// asks about included: the lines from its top border (a full-width rule)
+// down to its last option, the highlight left out. The spinner and the rest
+// of the session above the border are not part of it. With no options on
+// screen it is the last lines of the screen.
+func dialogSignature(screen string) string {
+	lines := strings.Split(screen, "\n")
+	first, last := -1, -1
+	for i, l := range lines {
+		if m := optionRe.FindStringSubmatch(l); m != nil {
+			if m[1] == "1" {
+				first = i
+			}
+			last = i
+		}
+	}
+	if first < 0 {
+		return tail(screen, 5)
+	}
+	top := max(first-40, 0)
+	for i := first - 1; i >= top; i-- {
+		if isRule(lines[i], '─') {
+			top = i + 1
+			break
+		}
+	}
+	var b strings.Builder
+	for _, l := range lines[top : last+1] {
+		if isRule(l, '╌') || strings.TrimSpace(l) == "" {
+			continue
+		}
+		b.WriteString(strings.TrimSpace(highlightRe.ReplaceAllString(l, "")))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// isRule reports whether a line is a horizontal rule of r (with at most a
+// short label in it, as the dialog's border carries the worker's name).
+func isRule(l string, r rune) bool {
+	l = strings.TrimSpace(l)
+	return strings.Count(l, string(r)) >= 20 && strings.Count(l, string(r)) >= len([]rune(l))*2/3
+}
+
+// kilo writes a token count as 123k.
+func kilo(n int64) string { return fmt.Sprintf("%dk", (n+500)/1000) }
 
 // respondKeys are the keys respond may press: enough to move through a
 // dialog, nothing that interrupts the session or changes its mode.
@@ -855,13 +1248,83 @@ func (s *Service) Stop(ctx context.Context, id string) (StopResult, error) {
 
 // --- helpers
 
-func (s *Service) startupState(w registry.Worker) startup {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if st, ok := s.starting[w.SessionID]; ok {
-		return st
+// claimStartup marks a startup dialog answered in the registry, under its
+// lock, and reports whether this call did it: false when another process
+// already answered it (or the worker is gone), so only one presses keys.
+func (s *Service) claimStartup(w registry.Worker, flag func(*registry.Worker) *bool) bool {
+	claimed := false
+	_ = s.store.Update(func(m map[string]registry.Worker) error {
+		cur, ok := m[w.ID]
+		if !ok || cur.SessionID != w.SessionID || *flag(&cur) {
+			return nil
+		}
+		*flag(&cur) = true
+		m[w.ID] = cur
+		claimed = true
+		return nil
+	})
+	return claimed
+}
+
+// interimKey identifies one interim answer: a later, different interim
+// answer of the same task is reported again.
+func interimKey(r Result) string {
+	h := sha256.Sum256([]byte(r.Answer + "\x00" + strings.Join(r.BackgroundPending, "\x00")))
+	return hex.EncodeToString(h[:8])
+}
+
+// markInterimSeen records which interim answer of task wait has reported.
+func (s *Service) markInterimSeen(id string, task int, key string) {
+	_ = s.store.Update(func(m map[string]registry.Worker) error {
+		cur, ok := m[id]
+		if !ok {
+			return nil
+		}
+		for i := range cur.Tasks {
+			if cur.Tasks[i].ID == task {
+				cur.Tasks[i].InterimSeen = key
+			}
+		}
+		m[id] = cur
+		return nil
+	})
+}
+
+// workerPrompt is what start_worker appends to a worker's system prompt.
+func (s *Service) workerPrompt(profile string) string {
+	if s.cfg.Guidance {
+		return WorkerPrompt(profile)
 	}
-	return startup{codeMode: "unknown"}
+	if profile == ProfileReadOnly {
+		return strings.TrimSpace(readOnlyGuidance)
+	}
+	return ""
+}
+
+// contextTokens is the worker's context size after its latest response, from
+// its transcript; 0 when unknown.
+func (s *Service) contextTokens(w registry.Worker) int64 {
+	path, err := transcript.Path(s.cfg.ClaudeDir, w.ProjectDir, w.SessionID)
+	if err != nil {
+		return 0
+	}
+	turns, err := transcript.ParseFile(path)
+	if err != nil {
+		return 0
+	}
+	return transcript.ContextTokens(turns)
+}
+
+// sleepUntil pauses for d, but not past deadline or the end of ctx.
+func sleepUntil(ctx context.Context, d time.Duration, deadline time.Time) {
+	d = min(d, time.Until(deadline))
+	if d <= 0 {
+		return
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
 }
 
 func (s *Service) worker(id string) (registry.Worker, error) {
@@ -876,6 +1339,8 @@ func (s *Service) save(w registry.Worker) error {
 	return s.store.Update(func(m map[string]registry.Worker) error {
 		if cur, ok := m[w.ID]; ok && cur.SessionID == w.SessionID {
 			w.Tasks = cur.Tasks
+			w.AnsweredTrust = w.AnsweredTrust || cur.AnsweredTrust
+			w.AnsweredConsent = w.AnsweredConsent || cur.AnsweredConsent
 		}
 		m[w.ID] = w
 		return nil

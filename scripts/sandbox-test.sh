@@ -15,8 +15,11 @@
 #   3. a second install changes nothing and makes no new backups;
 #   4. delegate doctor passes;
 #   5. MCP handshake, the tool list, start_worker -> send_task -> wait ->
-#      get_result, a permission prompt with respond, stop_worker
-#      (go test -tags sandbox ./e2e);
+#      get_result, a permission prompt with respond, a menu that strict
+#      respond refuses to answer "yes", the context size and its limit, an
+#      interim answer and the final one through the `delegate wait` command,
+#      a hung worker reported stalled, a read-only worker with an effort
+#      level and its hook, stop_worker (go test -tags sandbox ./e2e);
 #   6. install.sh --uninstall restores both files and deletes the binary, and
 #      the backups hold the original files.
 #

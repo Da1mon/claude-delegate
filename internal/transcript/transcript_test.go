@@ -158,3 +158,100 @@ func TestPastedPromptIsATask(t *testing.T) {
 		t.Fatalf("turns = %+v, %v", turns, err)
 	}
 }
+
+func TestBackgroundWorkAndContext(t *testing.T) {
+	turns, err := ParseFile("testdata/background.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 2 {
+		t.Fatalf("turns = %d, want 2", len(turns))
+	}
+	// Turn 1 started a background command, ended ("STARTED"), and went on
+	// by itself after the task-notification: not interim any more, and its
+	// answer is the one written after the notification.
+	t1 := turns[0]
+	if t1.Interim() || t1.Answer != "The build finished: bgdone." || !t1.Finished {
+		t.Fatalf("turn 1 = %+v", t1)
+	}
+	if got := t1.LastUsage.Context(); got != 7+1300+60 {
+		t.Errorf("turn 1 context = %d", got)
+	}
+	// Turn 2: the watcher was killed, the dev server still runs.
+	t2 := turns[1]
+	if !t2.Interim() || len(t2.PendingBackground) != 1 || t2.PendingBackground[0] != "Bash: npm run dev" {
+		t.Fatalf("turn 2 pending = %v", t2.PendingBackground)
+	}
+	// The subagent's usage (sidechain) is not the session's context.
+	if got := ContextTokens(turns); got != 4+1550+10 {
+		t.Errorf("context = %d", got)
+	}
+	// Cut right after the notification: the continuation has not answered
+	// yet, so the turn is not finished and has no answer.
+	raw, _ := os.ReadFile("testdata/background.jsonl")
+	lines := strings.SplitAfter(string(raw), "\n")
+	cut, err := Parse(strings.NewReader(strings.Join(lines[:6], "")))
+	if err != nil || len(cut) != 1 || cut[0].Finished || cut[0].Answer != "" || cut[0].Interim() {
+		t.Fatalf("cut after the notification = %+v, %v", cut, err)
+	}
+	if ContextTokens(nil) != 0 {
+		t.Error("empty transcript has no context")
+	}
+	// Merge keeps the later usage and both pending lists.
+	m := t1.Merge(t2)
+	if m.LastUsage != t2.LastUsage || !m.Interim() {
+		t.Errorf("merge = %+v", m)
+	}
+}
+
+func TestBackgroundTruncatedTranscript(t *testing.T) {
+	// A start the result confirms is pending until it ends; one the result
+	// refuses (Code Mode: "run_in_background is not available in the async
+	// REPL") or that has no result yet is not. A label longer than 80
+	// characters is cut.
+	long := strings.Repeat("x", 120)
+	in := `{"type":"user","message":{"role":"user","content":"go"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a1","name":"Agent","input":{"prompt":"` + long + `","run_in_background":true}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a1","content":"Agent running in background with ID: ag1"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"repl_1","name":"Bash","input":{"command":"sleep 20","run_in_background":true}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"repl_1","is_error":true,"content":"Bash: run_in_background is not available in the async REPL. Await the command instead."}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a3","name":"Bash","input":{"command":"make","run_in_background":true}}]}}
+`
+	turns, err := Parse(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := turns[0].PendingBackground
+	if len(p) != 1 || !strings.HasPrefix(p[0], "Agent: xxx") || !strings.HasSuffix(p[0], "…") || len([]rune(p[0])) != len("Agent: ")+81 {
+		t.Fatalf("pending = %q", p)
+	}
+}
+
+// A notification for work an earlier task started does not replace the
+// current task's answer, and subagent records do not touch the turn.
+func TestNotificationOfAnEarlierTask(t *testing.T) {
+	in := `{"type":"user","message":{"role":"user","content":"start the server"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"s1","name":"Bash","input":{"command":"npm run dev","run_in_background":true}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"s1","content":"Command running in background with ID: srv"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"server started"}]}}
+{"type":"system","subtype":"turn_duration","durationMs":10}
+{"type":"user","message":{"role":"user","content":"count the files"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"42 files"}]}}
+{"type":"system","subtype":"turn_duration","durationMs":10}
+{"type":"user","message":{"role":"user","content":"<task-notification>\n<task-id>srv</task-id>\n<status>completed</status>\n</task-notification>"}}
+{"type":"user","isSidechain":true,"message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+`
+	turns, err := Parse(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 2 {
+		t.Fatalf("turns = %d", len(turns))
+	}
+	if turns[0].Interim() {
+		t.Errorf("the server's end clears turn 1: %v", turns[0].PendingBackground)
+	}
+	if t2 := turns[1]; t2.Answer != "42 files" || !t2.Finished || t2.Interrupted {
+		t.Errorf("turn 2 = %+v", t2)
+	}
+}

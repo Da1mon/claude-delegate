@@ -161,9 +161,14 @@ func newEnv(t *testing.T, api *fakeAPI) env {
 	cfg := DefaultConfig()
 	cfg.ClaudeDir = filepath.Join(dir, "claude")
 	cfg.StartupTimeout = 2 * time.Second
+	cfg.StallGrace = 100 * time.Millisecond
+	cfg.Self = "/opt/delegate/bin/delegate"
 	svc := New(api, store, cfg)
 	svc.pause = time.Millisecond
+	svc.poll = 5 * time.Millisecond
 	settleTime = 50 * time.Millisecond
+	answerSettle = 20 * time.Millisecond
+	answerTries = 1
 	return env{svc: svc, api: api, store: store, claude: cfg.ClaudeDir, proj: proj}
 }
 
@@ -333,7 +338,7 @@ func TestSendWaitResult(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	sr, err := e.svc.Send(ctx, "w", "find broken links")
+	sr, err := e.svc.Send(ctx, "w", "find broken links", false)
 	if err != nil || sr.TaskID != 1 || sr.Status != StatusWorking {
 		t.Fatalf("send = %+v, %v", sr, err)
 	}
@@ -352,7 +357,7 @@ func TestSendWaitResult(t *testing.T) {
 	}
 
 	// A second task with the same prompt maps to the second turn.
-	if _, err := e.svc.Send(ctx, "w", "find broken links"); err != nil {
+	if _, err := e.svc.Send(ctx, "w", "find broken links", false); err != nil {
 		t.Fatal(err)
 	}
 	writeTranscript(t, e, w, "find broken links", "second answer, quite long")
@@ -386,15 +391,15 @@ func TestSendRefusals(t *testing.T) {
 	}
 	for _, c := range cases {
 		f.term.Status.State, f.term.State = c.state, c.live
-		if _, err := e.svc.Send(ctx, "w", "x"); CodeOf(err) != c.code {
+		if _, err := e.svc.Send(ctx, "w", "x", false); CodeOf(err) != c.code {
 			t.Errorf("state %q/%q: err = %v, want %s", c.state, c.live, err, c.code)
 		}
 	}
 	f.term.State, f.term.Status.State = "live", "idle"
-	if _, err := e.svc.Send(ctx, "w", "  "); CodeOf(err) != CodeInvalidArgs {
+	if _, err := e.svc.Send(ctx, "w", "  ", false); CodeOf(err) != CodeInvalidArgs {
 		t.Errorf("empty prompt: %v", err)
 	}
-	if _, err := e.svc.Send(ctx, "nobody", "x"); CodeOf(err) != CodeWorkerNotFound {
+	if _, err := e.svc.Send(ctx, "nobody", "x", false); CodeOf(err) != CodeWorkerNotFound {
 		t.Errorf("unknown worker: %v", err)
 	}
 }
@@ -435,25 +440,36 @@ func TestWaitStates(t *testing.T) {
 		t.Fatalf("dead = %+v", wr)
 	}
 
-	// done without a transcript: status done, hint explains the missing result.
+	// Settled without an answer in the transcript: looked at again for
+	// StallGrace, then stalled with the screen.
 	f.term.State, f.term.Status = "live", hc.Status{State: "done"}
 	f.wait = nil
+	f.screens = []string{"❯ \n"}
 	_ = e.store.Update(func(m map[string]registry.Worker) error {
 		w := m["w"]
 		w.Tasks = []registry.Task{{ID: 1, Prompt: "p"}}
 		m["w"] = w
 		return nil
 	})
-	if wr, _ := e.svc.Wait(ctx, "w", time.Second, 0); wr.Status != StatusDone || wr.Result != nil || wr.Hint == "" {
+	if wr, _ := e.svc.Wait(ctx, "w", time.Second, 0); wr.Status != StatusStalled || wr.Result != nil ||
+		!strings.Contains(wr.Hint, "without answering task 1") || wr.Screen != "❯" {
 		t.Fatalf("done without transcript = %+v", wr)
+	}
+	// With less time than the grace, wait says to call again.
+	e.svc.cfg.StallGrace = time.Hour
+	if wr, _ := e.svc.Wait(ctx, "w", time.Second, 0); wr.Status != StatusTimeout || !strings.Contains(wr.Hint, "not in the transcript yet") {
+		t.Fatalf("settling = %+v", wr)
 	}
 	if _, err := e.svc.Result(ctx, "w", 1, 0); CodeOf(err) != CodeTranscriptNotFound {
 		t.Fatalf("err = %v", err)
 	}
 }
 
+const permissionScreen = "Bash command\n\n  git push origin main\n\nDo you want to proceed?\n" +
+	"❯ 1. Yes\n  2. Yes, and don't ask again for git push commands\n  3. No, and tell Claude what to do differently (esc)\n"
+
 func TestRespond(t *testing.T) {
-	f := &fakeAPI{}
+	f := &fakeAPI{screens: []string{permissionScreen}}
 	e := newEnv(t, f)
 	seed(t, e, "w")
 	ctx := context.Background()
@@ -462,14 +478,49 @@ func TestRespond(t *testing.T) {
 		t.Fatalf("not blocked: %v", err)
 	}
 	f.term.Status.State = "blocked"
-	cases := map[string][]string{"yes": {"1"}, "Да": {"1"}, "no": {"esc"}, "2": {"2"}}
+	// The highlight moves to the option with the arrows; Enter confirms.
+	cases := map[string]struct{ keys, option string }{
+		"yes": {"enter", "1. Yes"}, "Да": {"enter", "1. Yes"}, "no": {"esc", ""},
+		"2": {"down enter", "2. Yes, and don't ask again for git push commands"},
+		"3": {"down down enter", "3. No, and tell Claude what to do differently (esc)"},
+	}
 	for answer, want := range cases {
 		f.keys = nil
 		r, err := e.svc.Respond(ctx, "w", answer, nil)
-		if err != nil || len(f.keys) != 1 || strings.Join(f.keys[0], ",") != strings.Join(want, ",") || r.Status != StatusBlocked {
+		if err != nil || len(f.keys) != 1 || strings.Join(f.keys[0], " ") != want.keys || r.Option != want.option || r.Status != StatusBlocked {
 			t.Errorf("%q: keys=%v r=%+v err=%v", answer, f.keys, r, err)
 		}
 	}
+	// Strict: an option must be on screen, and yes only presses a Yes.
+	f.keys = nil
+	var de *Error
+	if _, err := e.svc.Respond(ctx, "w", "4", nil); !errors.As(err, &de) || de.Code != CodeInvalidArgs || !strings.Contains(de.Screen, "git push") {
+		t.Errorf("option 4 is not on screen: %v", err)
+	}
+	f.screens, f.reads = []string{"Which file?\n  1. a.go\n  2. b.go\n❯ 3. c.go\n"}, 0
+	if _, err := e.svc.Respond(ctx, "w", "yes", nil); CodeOf(err) != CodeInvalidArgs {
+		t.Errorf("yes on a menu without Yes: %v", err)
+	}
+	if r, err := e.svc.Respond(ctx, "w", "1", nil); err != nil || r.Option != "1. a.go" || r.Sent != "keys: up up enter" {
+		t.Errorf("option 1 of the menu, from 3: %+v %v", r, err)
+	}
+	f.keys = f.keys[:1]
+	f.screens, f.reads = []string{"Pick\n  1. Yes\n  2. No\n"}, 0
+	if _, err := e.svc.Respond(ctx, "w", "yes", nil); CodeOf(err) != CodeInvalidArgs {
+		t.Errorf("a dialog without a highlight: %v", err)
+	}
+	// An older dialog in the scrollback does not count.
+	f.screens, f.reads = []string{permissionScreen + "\n● Done.\n\nPick one\n❯ 1. Retry\n"}, 0
+	if _, err := e.svc.Respond(ctx, "w", "yes", nil); CodeOf(err) != CodeInvalidArgs {
+		t.Errorf("yes must look at the newest dialog: %v", err)
+	}
+	if _, err := e.svc.Respond(ctx, "w", "2", nil); CodeOf(err) != CodeInvalidArgs {
+		t.Errorf("option 2 is only in an older dialog: %v", err)
+	}
+	if len(f.keys) != 1 {
+		t.Errorf("refused answers must press nothing: %v", f.keys)
+	}
+	f.screens, f.reads = []string{permissionScreen}, 0
 	r, err := e.svc.Respond(ctx, "w", "use the staging branch", nil)
 	if err != nil || r.Sent != "text" || f.sent[len(f.sent)-1] != "use the staging branch" {
 		t.Fatalf("text answer: %+v %v %v", r, err, f.sent)
