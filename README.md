@@ -169,10 +169,13 @@ Go was chosen because the official [go-sdk](https://github.com/modelcontextproto
 make test    # unit tests with -race (fake Herdr Core, transcript fixtures)
 make lint    # gofmt, go vet, golangci-lint
 make e2e     # a real worker in Herdr Core; uses your subscription quota (~20 s)
+make sandbox # install.sh into a temp HOME + the MCP flow with a fake claude; no model, no API key
 ./scripts/build-release.sh v0.0.0-dev   # all release archives into dist/
 ```
 
 The e2e test creates a temp folder with markdown files and starts a worker through `bin/delegate` over MCP. It checks that every broken link is found and nothing extra, that the transcript has `REPL` calls, that `git push` stops for confirmation and `respond` unblocks it, and then stops the worker.
+
+`make sandbox` (scripts/sandbox-test.sh) never touches your real setup. It sets `HOME` to a temp folder, seeds a Claude Desktop config and Claude Code settings, and installs the freshly built archive with `install.sh`. It checks that a dry run changes nothing, that install keeps the existing entries and backs both files up, that a second install changes nothing, and that `delegate doctor` passes. Then it runs `go test -tags sandbox ./e2e` against the installed binary, with a private Herdr Core and a fake `claude` (`e2e/fakeclaude`) that writes a canned Code Mode transcript. That run covers the MCP handshake, the tool list, `start_worker` → `send_task` → `wait` → `get_result`, a `git push` permission prompt answered both ways with `respond`, and `stop_worker`. Last, `--uninstall` must restore both files, and the backups must be the original files. The `sandbox` workflow runs the same script on a clean `macos-latest` runner (Apple Silicon) for every push to `staging`, after installing Claude Code and Herdr Core from their official installers. Only the model's own work and Code Mode itself are left to `make e2e`.
 
 Releases: push a tag `vX.Y.Z` and the `release` workflow builds darwin/linux/windows × amd64/arm64 archives with `checksums.txt` and publishes them. Tags with a `-` (like `v0.2.0-rc.1`) become pre-releases: `releases/latest` skips them, so normal installs don't pick them up.
 
