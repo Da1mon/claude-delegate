@@ -143,6 +143,16 @@ func writeReport(dir string) error {
 
 	armTotal := map[string]float64{}
 	armMain := map[string]float64{}
+	// The summary only adds up tasks that every arm ran.
+	full := map[string]bool{}
+	for _, t := range tasks {
+		full[t] = true
+		for _, a := range arms {
+			if len(groups[key{t, a}]) == 0 {
+				full[t] = false
+			}
+		}
+	}
 	for _, t := range tasks {
 		fmt.Fprintf(&b, "## %s\n\n", t)
 		fmt.Fprintf(&b, "| arm | pass | score | total tokens | main tokens | worker tokens | main peak context | model calls | tool calls (REPL) | MCP bytes to main | wall |\n")
@@ -169,8 +179,10 @@ func writeReport(dir string) error {
 				mcpb = append(mcpb, float64(r.MCPBytes))
 				wall = append(wall, float64(r.WallMS))
 			}
-			armTotal[a] += stats(total).med
-			armMain[a] += stats(main).med
+			if full[t] {
+				armTotal[a] += stats(total).med
+				armMain[a] += stats(main).med
+			}
 			fmt.Fprintf(&b, "| %s | %d/%d | %.2f | %s | %s | %s | %s | %s | %s | %s | %s |\n", a, pass, len(g), stats(score).med,
 				stats(total).tok(), stats(main).tok(), stats(worker).tok(), stats(peak).tok(), stats(calls).num(),
 				stats(calls2).num()+" ("+stats(repl).num()+")", stats(mcpb).tok(), stats(wall).dur())
@@ -179,7 +191,7 @@ func writeReport(dir string) error {
 	}
 
 	if base := armTotal["A"]; base > 0 {
-		fmt.Fprintf(&b, "## Summary (sum of medians over tasks)\n\n| arm | total tokens | vs A | main tokens | vs A |\n|---|---|---|---|---|\n")
+		fmt.Fprintf(&b, "## Summary (sum of medians over the tasks every arm ran)\n\n| arm | total tokens | vs A | main tokens | vs A |\n|---|---|---|---|---|\n")
 		for _, a := range arms {
 			fmt.Fprintf(&b, "| %s | %s | %.0f%% | %s | %.0f%% |\n", a, k(armTotal[a]), 100*armTotal[a]/base, k(armMain[a]), 100*armMain[a]/armMain["A"])
 		}
