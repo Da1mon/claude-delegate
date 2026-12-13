@@ -278,7 +278,7 @@ func CommandDialer(bin string) Dialer {
 		if err != nil {
 			return nil, err
 		}
-		cmd.Stderr = io.Discard
+		cmd.Stderr = os.Stderr // shows up in the MCP client's server log
 		if err := cmd.Start(); err != nil {
 			return nil, err
 		}

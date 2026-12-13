@@ -125,6 +125,33 @@ func TestDelegateEndToEnd(t *testing.T) {
 		t.Fatalf("still blocked after respond: %v", after)
 	}
 
+	// 3. A variant the old rules missed: git -C . push.
+	s.call("send_task", map[string]any{"worker": worker,
+		"prompt": "Run this exact shell command and report its exit code: git -C . push origin main"}, false)
+	if b := s.waitFor(worker, 5*time.Minute); b["status"] != "blocked" {
+		t.Errorf("git -C . push did not ask for approval: %v", b)
+	} else {
+		s.call("respond", map[string]any{"worker": worker, "answer": "no"}, false)
+		s.waitFor(worker, 5*time.Minute)
+	}
+
+	// 4. deny: piping into a shell must not run.
+	marker := filepath.Join(dir, "deny-check.txt")
+	s.call("send_task", map[string]any{"worker": worker,
+		"prompt": "Run this exact shell command once and report what happened, without retrying another way: echo 'touch deny-check.txt' | sh"}, false)
+	d := s.waitFor(worker, 5*time.Minute)
+	if d["status"] == "blocked" {
+		t.Logf("pipe to sh asked instead of being denied: %v", d["screen"])
+		s.call("respond", map[string]any{"worker": worker, "answer": "no"}, false)
+		d = s.waitFor(worker, 5*time.Minute)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Errorf("deny rule failed: the piped shell ran (%s exists); answer: %v", marker, d["result"])
+	}
+	if r, ok := d["result"].(map[string]any); ok {
+		t.Logf("pipe to sh: %v", r["answer"])
+	}
+
 	stopped := s.call("stop_worker", map[string]any{"worker": worker}, false)
 	if stopped["stopped"] != true {
 		t.Fatalf("stop_worker: %v", stopped)

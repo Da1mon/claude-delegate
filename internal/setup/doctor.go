@@ -45,7 +45,7 @@ type Check struct {
 func Doctor(ctx context.Context, e Env, binary string) []Check {
 	var cs []Check
 	cs = append(cs, checkClaude(ctx, e), checkHerdr(ctx))
-	cs = append(cs, checkDesktop(e, binary), checkCodeModeSetting(e))
+	cs = append(cs, checkDesktop(e, binary), checkCodeModeSetting(e), checkCodeModeBlockers(e))
 	return cs
 }
 
@@ -200,5 +200,41 @@ func checkCodeModeSetting(e Env) Check {
 	c.Level, c.Detail = Warn, CodeModeEnv+" is not set in "+e.SettingsPath()+
 		" (workers still get it; sessions Herdr recovers after a restart will not)"
 	c.Fix = "delegate setup"
+	return c
+}
+
+// codeModeBlockers are settings Claude Code's docs list as keeping Code Mode
+// off (an API key helper, a gateway, telemetry changes, Bedrock/Vertex).
+var codeModeBlockers = []struct{ key, sub, what string }{
+	{"apiKeyHelper", "", "apiKeyHelper"},
+	{"env", "ANTHROPIC_BASE_URL", "a gateway (ANTHROPIC_BASE_URL)"},
+	{"env", "HTTPS_PROXY", "a proxy (HTTPS_PROXY)"},
+	{"env", "DISABLE_TELEMETRY", "telemetry turned off (DISABLE_TELEMETRY)"},
+	{"env", "CLAUDE_CODE_ENABLE_TELEMETRY", "OpenTelemetry (CLAUDE_CODE_ENABLE_TELEMETRY)"},
+	{"env", "CLAUDE_CODE_USE_BEDROCK", "Amazon Bedrock"},
+	{"env", "CLAUDE_CODE_USE_VERTEX", "Google Vertex AI"},
+}
+
+func checkCodeModeBlockers(e Env) Check {
+	c := Check{Name: "Code Mode blockers"}
+	doc, _ := os.ReadFile(e.SettingsPath())
+	var found []string
+	for _, b := range codeModeBlockers {
+		var v []byte
+		if b.sub == "" {
+			v = getKey(doc, b.key)
+		} else {
+			v = getNested(doc, b.key, b.sub)
+		}
+		if v != nil {
+			found = append(found, b.what)
+		}
+	}
+	if len(found) == 0 {
+		c.Level, c.Detail = OK, "none found in "+e.SettingsPath()
+		return c
+	}
+	c.Level, c.Detail = Warn, "settings.json has "+strings.Join(found, ", ")+": these can keep Code Mode off"
+	c.Fix = "see https://code.claude.com/docs/en/code-mode; start_worker reports code_mode_unavailable if it stays off"
 	return c
 }

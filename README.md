@@ -25,7 +25,7 @@ The chat tab of Claude Desktop cannot run commands on your computer, so use the 
 
 What the installer does:
 
-1. Detects your OS and CPU and downloads the matching archive from the [latest release](https://github.com/Da1mon/claude-delegate/releases/latest) over plain HTTPS and checks it against `checksums.txt`. It needs only what the OS already has (`curl` or `wget`, `tar`, `shasum`; PowerShell on Windows), no GitHub CLI or Go.
+1. Detects your OS and CPU and downloads the matching archive from the [latest release](https://github.com/Da1mon/claude-delegate/releases/latest) over plain HTTPS and checks it against `checksums.txt` (that catches a broken download; each release also has a build provenance attestation: `gh attestation verify <archive> -R Da1mon/claude-delegate`). It needs only what the OS already has (`curl` or `wget`, `tar`, `shasum`; PowerShell on Windows), no GitHub CLI or Go.
 2. Installs the binary to `~/.local/bin/delegate` (`%LOCALAPPDATA%\Programs\claude-delegate\delegate.exe` on Windows).
 3. Runs `delegate setup`. Setup checks the prerequisites, shows a diff of every config file it will change, asks for confirmation (or takes `--yes`), and copies each file to `~/.claude/backups/<file>.<time>.bak` before writing it. It changes two things:
    - adds `"env": {"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"}` to `~/.claude/settings.json` (skip with `--no-code-mode`);
@@ -91,11 +91,11 @@ One task goes like this. `send_task` pastes the prompt into the worker's termina
 | Tool | Arguments | Answer |
 |---|---|---|
 | `list_workers` | — | `workers[]`: `worker`, `project_dir`, `status`, `code_mode`, `model`, `session_id`, `last_task_id` |
-| `start_worker` | `project_dir` (absolute), `name?`, `model?` (default `claude-opus-5-5`), `permission_mode?` (default `auto`) | handle `worker`, `status: idle`, `code_mode: on` |
-| `send_task` | `worker`, `prompt` | `task_id`, `status: working` |
-| `wait` | `worker`, `timeout_s?` (1–50, default 45), `max_chars?` | `status`: `done` (with `result`), `blocked` (with `question` and `screen`), `timeout`, `error`, `dead`, `idle` (task did not start) |
-| `get_result` | `worker`, `task_id?`, `max_chars?` (8000) | `answer`, `truncated`, `finished`, `code_mode_used`, `repl_calls`, `tool_calls`, `tools`, `output_tokens`, `duration_ms`, `transcript_path` |
-| `respond` | `worker`, `answer` (`yes`, `no`, option number or text) or `keys` | what was sent and the new `status` |
+| `start_worker` | `project_dir` (absolute), `name?`, `model?` (default `claude-opus-5-5`), `permission_mode?` (`auto` by default, or `acceptEdits`, `default`, `plan`; `bypassPermissions` and `dontAsk` are refused) | handle `worker`, `status: idle`, `code_mode: on`; after 40 s `status: starting`, and `wait` finishes the startup |
+| `send_task` | `worker`, `prompt` (one starting with `/`, `!` or `#` gets a `Task: ` prefix, so Claude Code doesn't read it as a command) | `task_id`, `status: working` |
+| `wait` | `worker`, `timeout_s?` (1–50, default 45), `max_chars?` | `status`: `done` (with `result`), `blocked` (with `question` and `screen`), `timeout`, `error`, `dead`, `idle` (ready, no task, or the task did not start) |
+| `get_result` | `worker`, `task_id?`, `max_chars?` (8000) | `answer`, `truncated`, `finished`, `code_mode_used`, `repl_calls`, `tool_calls`, `tools`, `output_tokens`, `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` (each response counted once), `duration_ms`, `transcript_path` |
+| `respond` | `worker`, `answer` (`yes`, `no`, option number, or text for a question) or `keys` (`enter`, `esc`, arrows, `tab`, `space`, `1`–`9`, `y`, `n`) | what was sent and the new `status`; works only while the worker is `blocked`, and a permission prompt takes no free text |
 | `stop_worker` | `worker` | `stopped`, `session_id`, a `resume` command to continue by hand |
 
 Errors come back as a result with `isError` and JSON `{code, message, hint, screen?}`:
@@ -118,10 +118,12 @@ Errors come back as a result with `isError` and JSON `{code, message, hint, scre
 
 Workers run in auto mode. They get the rules in [`internal/delegate/worker-settings.json`](internal/delegate/worker-settings.json) via `--settings`, and these rules apply only to workers, not to your own sessions:
 
-- **ask**: `git push`, `rm -rf`, `rm -fr`, `rm -r`, `sudo`. The worker goes `blocked`, and Desktop asks you, then answers with `respond`.
-- **deny**: `curl … | sh/bash/zsh`, `wget … | sh/bash/zsh`.
+- **ask**: `git push` (also `git -C <dir> push`), `git reset --hard`, `git clean`, `git branch -D`, recursive or forced `rm` (`rm -r…`, `rm -R…`, `rm -f…`, flags after the path, `/bin/rm`), `find … -delete`, `sudo`. The worker goes `blocked`; Desktop shows you the command and passes your decision with `respond`.
+- **deny**: a bare shell reading its input (`sh`, `bash`, `zsh`, also with `-` or `-s`). Claude Code checks each part of a pipeline separately, so this is what stops `curl … | sh`.
 
-The e2e test checks that Claude Code shows "Rule Bash(git push *) from command line arguments overrides auto mode" and waits for an answer.
+The e2e test runs a real Code Mode worker and checks that `git push` and `git -C . push` stop for approval and that `echo 'touch x' | sh` is denied and creates nothing.
+
+These rules are a safety net against accidents, not a security boundary. Claude Code's docs say a Bash rule covers the usual way to write a command and can be bypassed by another spelling, and in auto mode the classifier judges a Code Mode script as a whole. Start workers only in folders you trust; `DELEGATE_ALLOWED_ROOTS` limits which ones.
 
 ### Environment variables
 
@@ -132,8 +134,10 @@ Set them in the `env` block of the `delegate` entry in Desktop's config; `delega
 | `DELEGATE_MODEL` | default model (`claude-opus-5-5`) |
 | `DELEGATE_PERMISSION_MODE` | default mode (`auto`) |
 | `DELEGATE_HC_BIN` | path to `hc` if it is not in `~/.local/bin` or PATH |
-| `DELEGATE_CLAUDE_BIN` | the claude command (default: `claude` from Herdr Core's PATH) |
-| `DELEGATE_STATE_DIR` | folder of the worker registry |
+| `DELEGATE_CLAUDE_BIN` | the claude command. By default delegate finds it: its own PATH, then `~/.local/bin`, `~/.claude/local`, `~/.npm-global/bin`, `~/.bun/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, then your login shell |
+| `DELEGATE_TRUST_FOLDER` | `0` to stop workers from answering Claude Code's "trust this folder?" dialog themselves; then `start_worker` stops there and you decide |
+| `DELEGATE_ALLOWED_ROOTS` | folders (separated by `:`, `;` on Windows) that `project_dir` must be inside; empty means any folder |
+| `DELEGATE_STATE_DIR` | folder of the worker registry (it keeps the last 50 prompts of each worker in plain text) and the install record |
 | `CLAUDE_CONFIG_DIR` | Claude Code's folder if it is not `~/.claude` |
 
 ## Why this design
@@ -160,6 +164,9 @@ Go was chosen because the official [go-sdk](https://github.com/modelcontextproto
 - Answers to confirmations (`respond: yes` presses "1", `no` presses Esc) target the current Claude Code dialogs.
 - Code Mode sessions resume only with Code Mode on. If the variable is removed, Claude Code moves such a session to ordinary tools.
 - Only the local machine is supported: remote Herdr machines (`--on`) are not.
+- If Herdr Core restarts, workers are not brought back (that would lose their permission rules): they report `dead`, and you start them again.
+- Code Mode stays off with some settings: an `apiKeyHelper`, a gateway or proxy, changed telemetry, Bedrock or Vertex, and a few more listed in the [Code Mode docs](https://code.claude.com/docs/en/code-mode). `delegate doctor` warns about the ones in `settings.json`; `start_worker` then fails with `code_mode_unavailable`.
+- If your account has no auto mode, Claude Code starts in the default mode, and the worker asks before most actions.
 - MCP clients may not pass the `instructions` field to the model. Tool descriptions carry the key rules for that case.
 - The binaries are not notarized. `curl` does not set the macOS quarantine flag, so the installer works; an archive downloaded in a browser may need `xattr -d com.apple.quarantine delegate`.
 
@@ -200,7 +207,7 @@ curl -fsSL https://raw.githubusercontent.com/Da1mon/claude-delegate/main/install
 
 On Windows: `& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Da1mon/claude-delegate/main/install.ps1))) -Uninstall`.
 
-Uninstall shows the diff, backs the files up, and removes the worker registry. Workers still running in Herdr are not touched: stop them with `stop_worker` or `hc kill`. You can also restore whole files from `~/.claude/backups/`. Restart Claude Desktop afterwards.
+Uninstall shows the diff, backs the files up, and removes the worker registry. It removes `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE` only if `delegate setup` added it (`--remove-code-mode` removes it anyway). Workers still running in Herdr are not touched: stop them with `stop_worker` or `hc kill`. You can also restore whole files from `~/.claude/backups/`. Restart Claude Desktop afterwards.
 
 ## License
 

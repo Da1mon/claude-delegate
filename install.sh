@@ -20,6 +20,25 @@ REPO=Da1mon/claude-delegate
 INSTALL_DIR=${DELEGATE_INSTALL_DIR:-$HOME/.local/bin}
 DEST=$INSTALL_DIR/delegate
 
+usage() {
+  cat <<'USAGE'
+Install delegate from GitHub releases and connect it to Claude Desktop.
+
+  curl -fsSL https://raw.githubusercontent.com/Da1mon/claude-delegate/main/install.sh | sh -s -- [flags]
+
+  --dry-run        download and verify, check prerequisites, show the config diff; change nothing
+  --yes            apply the config changes without asking (needed when there is no terminal)
+  --version vX.Y.Z install that release instead of the latest
+  --prerelease     install the newest release, pre-releases included (test builds)
+  --no-code-mode   do not turn on Code Mode in ~/.claude/settings.json
+  --uninstall      remove delegate from Claude Desktop's config and delete the binary
+
+The binary goes to ~/.local/bin/delegate (DELEGATE_INSTALL_DIR changes it).
+Config files are backed up to ~/.claude/backups/ before they change.
+To check a download's build provenance: gh attestation verify <archive> -R Da1mon/claude-delegate
+USAGE
+}
+
 DRY=0 YES=0 VERSION="" PRE=0 UNINSTALL=0 SETUP_FLAGS=""
 while [ $# -gt 0 ]; do
   case $1 in
@@ -29,7 +48,7 @@ while [ $# -gt 0 ]; do
     --prerelease) PRE=1 ;;
     --no-code-mode) SETUP_FLAGS="$SETUP_FLAGS --no-code-mode" ;;
     --uninstall) UNINSTALL=1 ;;
-    -h|--help) sed -n '2,18p' "$0" 2>/dev/null || true; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
     *) echo "unknown flag: $1" >&2; exit 2 ;;
   esac
   shift

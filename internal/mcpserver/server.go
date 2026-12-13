@@ -26,7 +26,9 @@ func New(svc *delegate.Service, version string) *mcp.Server {
 
 	f, t := false, true
 	readOnly := &mcp.ToolAnnotations{ReadOnlyHint: true}
-	acting := &mcp.ToolAnnotations{DestructiveHint: &f, OpenWorldHint: &f}
+	// A worker can edit and delete files, run commands and push: tools that
+	// start one or give it work are destructive and open-world.
+	acting := &mcp.ToolAnnotations{DestructiveHint: &t, OpenWorldHint: &t}
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "list_workers",
@@ -117,7 +119,7 @@ type StartIn struct {
 	ProjectDir     string `json:"project_dir" jsonschema:"absolute path of the project folder"`
 	Name           string `json:"name,omitempty" jsonschema:"worker name (a-z 0-9 - _); default: the folder name"`
 	Model          string `json:"model,omitempty" jsonschema:"full model id, default claude-opus-5-5 (Code Mode needs a full 5.5 or Fable 5.2 id)"`
-	PermissionMode string `json:"permission_mode,omitempty" jsonschema:"auto (default), acceptEdits, default or plan"`
+	PermissionMode string `json:"permission_mode,omitempty" jsonschema:"auto (default), acceptEdits, default or plan; other modes are refused"`
 }
 
 // SendIn is send_task's input.

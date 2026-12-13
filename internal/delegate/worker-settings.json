@@ -6,18 +6,30 @@
     "ask": [
       "Bash(git push)",
       "Bash(git push *)",
-      "Bash(rm -rf *)",
-      "Bash(rm -fr *)",
-      "Bash(rm -r *)",
+      "Bash(git * push *)",
+      "Bash(git reset --hard*)",
+      "Bash(git clean *)",
+      "Bash(git branch -D *)",
+      "Bash(rm -r*)",
+      "Bash(rm -R*)",
+      "Bash(rm -f*)",
+      "Bash(rm * -r*)",
+      "Bash(rm * -R*)",
+      "Bash(rm * -f*)",
+      "Bash(/bin/rm *)",
+      "Bash(find * -delete*)",
       "Bash(sudo *)"
     ],
     "deny": [
-      "Bash(curl * | sh)",
-      "Bash(curl * | bash)",
-      "Bash(curl * | zsh)",
-      "Bash(wget * | sh)",
-      "Bash(wget * | bash)",
-      "Bash(wget * | zsh)"
+      "Bash(sh)",
+      "Bash(sh -)",
+      "Bash(sh -s*)",
+      "Bash(bash)",
+      "Bash(bash -)",
+      "Bash(bash -s*)",
+      "Bash(zsh)",
+      "Bash(zsh -)",
+      "Bash(zsh -s*)"
     ]
   }
 }

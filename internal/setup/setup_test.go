@@ -105,7 +105,7 @@ func TestInstallUninstallRoundTrip(t *testing.T) {
 				t.Fatalf("second install should change nothing: %+v", again)
 			}
 
-			un, err := PlanUninstall(e, false)
+			un, err := PlanUninstall(e, true)
 			if err != nil || len(un) != 2 {
 				t.Fatalf("uninstall plan: %v %d", err, len(un))
 			}
@@ -160,5 +160,35 @@ func TestUnifiedDiff(t *testing.T) {
 	}
 	if unifiedDiff("f", []byte(a), []byte(a)) != "" {
 		t.Error("equal files should have no diff")
+	}
+}
+
+func TestUninstallKeepsUsersOwnCodeMode(t *testing.T) {
+	e := testEnv(t, "darwin")
+	write(t, e.SettingsPath(), "{\n  \"env\": {\n    \"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE\": \"1\"\n  }\n}\n")
+	cs, err := PlanInstall(e, Options{Binary: "/d", CodeMode: true})
+	if err != nil || len(cs) != 1 || cs[0].Path != e.DesktopConfigPath() {
+		t.Fatalf("only Desktop should change: %v %+v", err, cs)
+	}
+	if _, err := Apply(cs, e.BackupDir(), time.Unix(0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordInstall(e, cs); err != nil {
+		t.Fatal(err)
+	}
+	if e.AddedCodeMode() {
+		t.Fatal("setup did not add Code Mode, the user had it")
+	}
+
+	e2 := testEnv(t, "darwin")
+	cs2, _ := PlanInstall(e2, Options{Binary: "/d", CodeMode: true})
+	_, _ = Apply(cs2, e2.BackupDir(), time.Unix(0, 0))
+	_ = RecordInstall(e2, cs2)
+	if !e2.AddedCodeMode() {
+		t.Fatal("setup added Code Mode and should remember it")
+	}
+	e2.ForgetInstall()
+	if e2.AddedCodeMode() {
+		t.Fatal("record not removed")
 	}
 }
