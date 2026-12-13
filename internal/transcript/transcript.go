@@ -60,6 +60,7 @@ type Entry struct {
 }
 
 type message struct {
+	ID      string          `json:"id"`
 	Role    string          `json:"role"`
 	Content json.RawMessage `json:"content"`
 	Usage   *Usage          `json:"usage"`
@@ -86,9 +87,11 @@ type Turn struct {
 	// Answer is the text Claude wrote after its last tool call of the turn.
 	Answer string
 	// AllText is every text block of the turn, in order.
-	AllText    []string
-	ToolCalls  map[string]int
-	Usage      Usage
+	AllText   []string
+	ToolCalls map[string]int
+	Usage     Usage
+	// Responses is the number of model responses (API calls) in the turn.
+	Responses  int
 	DurationMs int64
 	// Finished is true once a turn_duration record closed the turn.
 	Finished bool
@@ -112,6 +115,9 @@ func Parse(r io.Reader) ([]Turn, error) {
 	var turns []Turn
 	var cur *Turn
 	textSinceTool := []string{}
+	// Claude Code writes one line per content block and repeats the
+	// response's usage on each, so usage is counted once per message id.
+	seen := map[string]bool{}
 
 	br := bufio.NewReaderSize(r, 1<<20)
 	for {
@@ -131,7 +137,12 @@ func Parse(r io.Reader) ([]Turn, error) {
 				case e.Type == "assistant":
 					var m message
 					if json.Unmarshal(e.Message, &m) == nil {
-						if m.Usage != nil {
+						first := m.ID == "" || !seen[m.ID]
+						if m.ID != "" {
+							seen[m.ID] = true
+						}
+						if m.Usage != nil && first {
+							cur.Responses++
 							cur.Usage.InputTokens += m.Usage.InputTokens
 							cur.Usage.OutputTokens += m.Usage.OutputTokens
 							cur.Usage.CacheCreationInputTokens += m.Usage.CacheCreationInputTokens

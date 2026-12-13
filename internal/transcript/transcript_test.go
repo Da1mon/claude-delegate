@@ -119,3 +119,19 @@ func TestPath(t *testing.T) {
 		t.Fatalf("fallback Path = %q, %v", got, err)
 	}
 }
+
+func TestParseCountsUsageOncePerMessage(t *testing.T) {
+	in := `{"type":"user","message":{"role":"user","content":"go"}}
+{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"a"}],"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":100}}}
+{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","name":"Bash","input":{}}],"usage":{"input_tokens":10,"output_tokens":5,"cache_read_input_tokens":100}}}
+{"type":"assistant","message":{"id":"m2","role":"assistant","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":200}}}
+`
+	turns, err := Parse(strings.NewReader(in))
+	if err != nil || len(turns) != 1 {
+		t.Fatalf("turns = %d, %v", len(turns), err)
+	}
+	u := turns[0].Usage
+	if u.InputTokens != 11 || u.OutputTokens != 7 || u.CacheReadInputTokens != 300 || turns[0].Responses != 2 {
+		t.Errorf("usage = %+v, responses = %d", u, turns[0].Responses)
+	}
+}
