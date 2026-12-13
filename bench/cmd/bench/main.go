@@ -114,9 +114,9 @@ func cmdCheck(args []string) error {
 
 type runConfig struct {
 	out, model, workerModel, delegateBin, claudeBin, orchSystem, textFile string
-	timeout                                                                 time.Duration
-	seed                                                                    int64
-	claudeDir                                                               string
+	timeout                                                               time.Duration
+	seed                                                                  int64
+	claudeDir                                                             string
 }
 
 // Result is one run, one line of results.jsonl.
@@ -173,6 +173,8 @@ func cmdRun(args []string) error {
 	fs.StringVar(&c.textFile, "text", "", "JSON file with instructions/tool description overrides for delegate (DELEGATE_TEXT_FILE)")
 	startAt := fs.String("start-at", "", "local time HH:MM to start at (waits until then)")
 	dry := fs.Bool("dry-run", false, "print the plan and exit")
+	limitWait := fs.Duration("limit-wait", 30*time.Minute, "on a usage limit, wait this long and retry the run")
+	limitMax := fs.Duration("limit-max-wait", 10*time.Hour, "give up after waiting this long in total for limits")
 	_ = fs.Parse(args)
 	if c.workerModel == "" {
 		c.workerModel = c.model
@@ -247,23 +249,34 @@ func cmdRun(args []string) error {
 		return err
 	}
 
-	for i, j := range jobs {
+	waited := time.Duration(0)
+	for i := 0; i < len(jobs); i++ {
+		j := jobs[i]
 		id := fmt.Sprintf("%s-%s-%d", j.task, j.arm, j.rep)
 		if _, err := os.Stat(filepath.Join(c.out, "runs", id, "result.json")); err == nil {
 			fmt.Printf("[%d/%d] %s: done before, skipped\n", i+1, len(jobs), id)
 			continue
 		}
-		fmt.Printf("[%d/%d] %s ... ", i+1, len(jobs), id)
+		fmt.Printf("[%d/%d] %s %s ... ", i+1, len(jobs), time.Now().Format("15:04"), id)
 		r := runOne(c, ans, j.task, bench.Arms[j.arm], j.rep, id)
+		if r.LimitHit {
+			_ = os.Rename(filepath.Join(c.out, "runs", id), filepath.Join(c.out, "runs", fmt.Sprintf("%s.limit-%d", id, time.Now().Unix())))
+			if waited >= *limitMax {
+				fmt.Println("usage limit; waited too long, stopping. Rerun the same command to resume.")
+				break
+			}
+			fmt.Printf("usage limit; waiting %s and retrying\n", *limitWait)
+			time.Sleep(*limitWait)
+			waited += *limitWait
+			i--
+			continue
+		}
 		fmt.Printf("pass=%v score=%.2f total=%.0f main=%.0f worker=%.0f repl=%d %s %s\n", r.Score.Pass, r.Score.Score,
 			r.Total.Weighted, r.Main.Weighted, r.Worker.Weighted, r.ReplCalls, time.Duration(r.WallMS)*time.Millisecond, r.Error)
 		if err := appendResult(c.out, r); err != nil {
 			return err
 		}
-		if r.LimitHit {
-			fmt.Println("bench: usage limit reached; stopping. Rerun the same command later to resume.")
-			break
-		}
+		_ = writeReport(c.out)
 	}
 	return writeReport(c.out)
 }
@@ -401,9 +414,9 @@ func runOne(c runConfig, ans fixture.Answers, task string, arm bench.Arm, rep in
 	r.ReplCalls = r.Main.Tools["REPL"]
 
 	if arm.Delegate {
+		r.SendTasks = sendTasks(filepath.Join(dir, "state", "workers.json"))
 		collectWorkers(c, arm, dir, &r)
 		readTrace(filepath.Join(dir, "trace.jsonl"), &r)
-		r.SendTasks = sendTasks(filepath.Join(dir, "state", "workers.json"))
 	}
 	r.Score = check.Run(task, repo, filepath.Join(c.out, "fixture"), ans)
 	b, _ := json.MarshalIndent(r, "", "  ")
