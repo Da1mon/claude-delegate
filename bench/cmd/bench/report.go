@@ -145,14 +145,14 @@ func writeReport(dir string) error {
 	armMain := map[string]float64{}
 	for _, t := range tasks {
 		fmt.Fprintf(&b, "## %s\n\n", t)
-		fmt.Fprintf(&b, "| arm | pass | score | total tokens | main tokens | worker tokens | main peak context | model calls | REPL calls | MCP bytes to main | wall |\n")
+		fmt.Fprintf(&b, "| arm | pass | score | total tokens | main tokens | worker tokens | main peak context | model calls | tool calls (REPL) | MCP bytes to main | wall |\n")
 		fmt.Fprintf(&b, "|---|---|---|---|---|---|---|---|---|---|---|\n")
 		for _, a := range arms {
 			g := groups[key{t, a}]
 			if len(g) == 0 {
 				continue
 			}
-			var score, total, main, worker, peak, calls, repl, mcpb, wall []float64
+			var score, total, main, worker, peak, calls, calls2, repl, mcpb, wall []float64
 			pass := 0
 			for _, r := range g {
 				if r.Score.Pass {
@@ -165,6 +165,7 @@ func writeReport(dir string) error {
 				peak = append(peak, float64(r.Main.PeakContext))
 				calls = append(calls, float64(r.Main.Responses+r.Worker.Responses))
 				repl = append(repl, float64(r.ReplCalls))
+				calls2 = append(calls2, float64(sumTools(r.Main.Tools)+sumTools(r.Worker.Tools)))
 				mcpb = append(mcpb, float64(r.MCPBytes))
 				wall = append(wall, float64(r.WallMS))
 			}
@@ -172,7 +173,7 @@ func writeReport(dir string) error {
 			armMain[a] += stats(main).med
 			fmt.Fprintf(&b, "| %s | %d/%d | %.2f | %s | %s | %s | %s | %s | %s | %s | %s |\n", a, pass, len(g), stats(score).med,
 				stats(total).tok(), stats(main).tok(), stats(worker).tok(), stats(peak).tok(), stats(calls).num(),
-				stats(repl).num(), stats(mcpb).tok(), stats(wall).dur())
+				stats(calls2).num()+" ("+stats(repl).num()+")", stats(mcpb).tok(), stats(wall).dur())
 		}
 		fmt.Fprintln(&b)
 	}
@@ -218,4 +219,12 @@ func writeReport(dir string) error {
 		fmt.Fprintf(&b, "## Problems\n\n%s\n", strings.Join(probs, "\n"))
 	}
 	return os.WriteFile(filepath.Join(dir, "report.md"), []byte(b.String()), 0o600)
+}
+
+func sumTools(m map[string]int) int {
+	n := 0
+	for _, v := range m {
+		n += v
+	}
+	return n
 }

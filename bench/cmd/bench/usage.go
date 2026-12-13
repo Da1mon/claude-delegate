@@ -13,9 +13,10 @@ type Usage struct {
 	CacheWrite  int64          `json:"cache_write"`
 	CacheRead   int64          `json:"cache_read"`
 	Responses   int            `json:"responses"`
-	PeakContext int64          `json:"peak_context"` // largest prompt of one response: input+cache
-	Tools       map[string]int `json:"tools,omitempty"`
-	Weighted    float64        `json:"weighted"` // input-token equivalents, see weigh
+	PeakContext int64          `json:"peak_context"`          // largest prompt of one response: input+cache
+	Tools       map[string]int `json:"tools,omitempty"`       // tool calls the model made
+	Inner       map[string]int `json:"inner_tools,omitempty"` // tool calls made from inside REPL scripts
+	Weighted    float64        `json:"weighted"`              // input-token equivalents, see weigh
 	Found       bool           `json:"found"`
 }
 
@@ -41,6 +42,12 @@ func (u *Usage) add(o Usage) {
 	for k, v := range o.Tools {
 		u.Tools[k] += v
 	}
+	if u.Inner == nil {
+		u.Inner = map[string]int{}
+	}
+	for k, v := range o.Inner {
+		u.Inner[k] += v
+	}
 	u.Found = u.Found || o.Found
 	u.weigh()
 }
@@ -48,7 +55,7 @@ func (u *Usage) add(o Usage) {
 // readUsage parses a Claude Code transcript. Usage is repeated on every
 // content-block line of a response, so it is counted once per message id.
 func readUsage(path string) Usage {
-	u := Usage{Tools: map[string]int{}}
+	u := Usage{Tools: map[string]int{}, Inner: map[string]int{}}
 	f, err := os.Open(path) //nolint:gosec // our own run's transcript
 	if err != nil {
 		return u
@@ -64,6 +71,7 @@ func readUsage(path string) Usage {
 				Type    string `json:"type"`
 				Message struct {
 					ID      string `json:"id"`
+					Model   string `json:"model"`
 					Content []struct {
 						Type string `json:"type"`
 						Name string `json:"name"`
@@ -77,13 +85,19 @@ func readUsage(path string) Usage {
 				} `json:"message"`
 			}
 			if json.Unmarshal(line, &e) == nil && e.Type == "assistant" {
-				for _, b := range e.Message.Content {
+				m := e.Message
+				// Calls made by a REPL script are logged as "<synthetic>" responses.
+				synthetic := m.Model == "<synthetic>"
+				for _, b := range m.Content {
 					if b.Type == "tool_use" {
-						u.Tools[b.Name]++
+						if synthetic {
+							u.Inner[b.Name]++
+						} else {
+							u.Tools[b.Name]++
+						}
 					}
 				}
-				m := e.Message
-				if m.Usage != nil && (m.ID == "" || !seen[m.ID]) {
+				if !synthetic && m.Usage != nil && (m.ID == "" || !seen[m.ID]) {
 					seen[m.ID] = true
 					u.Responses++
 					u.Input += m.Usage.In
