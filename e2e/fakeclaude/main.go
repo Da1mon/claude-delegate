@@ -8,9 +8,11 @@
 //   - writes a canned turn to ~/.claude/projects/<slug>/<session-id>.jsonl,
 //     with one REPL tool call, so the result reads as Code Mode;
 //   - asks for permission (blocked, kind=permission) when the prompt
-//     mentions "git push": "1" allows it, Esc declines;
-//   - shows a menu without Yes (blocked, kind=question) when the prompt
-//     mentions "pick one": a digit picks that option;
+//     mentions "git push", and shows a menu without Yes (blocked,
+//     kind=question) when it mentions "pick one". As in Claude Code, option
+//     1 starts highlighted, the arrows move the highlight, Enter confirms
+//     it and Esc declines; a digit alone does nothing. A declined prompt
+//     ends the turn with Claude Code's interrupt note and no answer;
 //   - ends its turn with a background command still running when the prompt
 //     mentions "in the background" (an interim answer), then goes on when
 //     the command "ends" and writes the final answer;
@@ -222,42 +224,87 @@ func (f *fake) task(prompt string) error {
 	case strings.Contains(prompt, "pick one"):
 		status("blocked", "kind=question")
 		out("\nWhich one?\n❯ 1. Alpha\n  2. Beta\n")
-		choice, err := f.digit()
+		choice, err := f.choose(2)
 		if err != nil {
 			return err
 		}
+		if choice == 0 {
+			return f.declined(prompt)
+		}
 		status("working")
-		answer = fmt.Sprintf("FAKE-RESULT: picked option %c", choice)
-	}
-	if strings.Contains(prompt, "git push") {
+		answer = fmt.Sprintf("FAKE-RESULT: picked option %d", choice)
+	case strings.Contains(prompt, "git push"):
 		status("blocked", "kind=permission")
-		out("\nBash command\n\n  git push origin main\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No, and tell Claude what to do differently (esc)\n")
-		allowed, err := f.permission()
+		out("\nBash command\n\n  git push origin main\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n\nesc to cancel\n")
+		choice, err := f.choose(2)
 		if err != nil {
 			return err
 		}
-		status("working")
-		if allowed {
-			answer = "FAKE-RESULT: git push allowed, exit code 0"
-		} else {
-			answer = "FAKE-RESULT: git push was declined"
+		if choice != 1 {
+			return f.declined(prompt)
 		}
+		status("working")
+		answer = "FAKE-RESULT: git push allowed, exit code 0"
 	}
 	out("\n%s\n", answer)
 	return f.writeTurn(prompt, answer, time.Since(start))
 }
 
-// digit waits for a digit key.
-func (f *fake) digit() (byte, error) {
+// choose runs a menu of n options: option 1 starts highlighted, up and down
+// move the highlight, Enter returns it, Esc returns 0. Other keys, digits
+// included, do nothing.
+func (f *fake) choose(n int) (int, error) {
+	h := 1
 	for {
 		c, err := f.in.ReadByte()
 		if err != nil {
 			return 0, err
 		}
-		if c >= '1' && c <= '9' {
-			return c, nil
+		switch c {
+		case '\r', '\n':
+			return h, nil
+		case 0x1b:
+			if f.in.Buffered() == 0 {
+				return 0, nil // a lone Esc
+			}
+			next, _ := f.in.ReadByte()
+			if next != '[' && next != 'O' {
+				return 0, nil
+			}
+			final, err := f.in.ReadByte()
+			if err != nil {
+				return 0, err
+			}
+			switch {
+			case final == 'A' && h > 1:
+				h--
+			case final == 'B' && h < n:
+				h++
+			}
 		}
 	}
+}
+
+// declined ends the turn the way Claude Code does after Esc on a prompt:
+// the rejected call, the interrupt note, no answer and no turn_duration.
+func (f *fake) declined(prompt string) error {
+	out("\n  ⎿  Interrupted · What should Claude do instead?\n")
+	cwd, _ := os.Getwd()
+	f.turns++
+	tool := fmt.Sprintf("toolu_no_%d", f.turns)
+	return f.write([]any{
+		map[string]any{"type": "user", "sessionId": f.session, "cwd": cwd,
+			"message": map[string]any{"role": "user", "content": prompt}},
+		map[string]any{"type": "assistant", "message": map[string]any{"id": "msg_" + tool, "role": "assistant",
+			"content": []any{map[string]any{"type": "tool_use", "id": tool, "name": "Bash",
+				"input": map[string]any{"command": "git push origin main"}}},
+			"usage": f.usage()}},
+		map[string]any{"type": "user", "message": map[string]any{"role": "user",
+			"content": []any{map[string]any{"type": "tool_result", "tool_use_id": tool,
+				"content": "The user doesn't want to proceed with this tool use. The tool use was rejected."}}}},
+		map[string]any{"type": "user", "message": map[string]any{"role": "user",
+			"content": []any{map[string]any{"type": "text", "text": "[Request interrupted by user for tool use]"}}}},
+	})
 }
 
 // background writes a turn that starts a command in the background and ends
@@ -310,31 +357,6 @@ func (f *fake) background(prompt string, delay time.Duration, start time.Time) e
 // usage is a response's usage: the context grows by 1000 tokens a turn.
 func (f *fake) usage() map[string]any {
 	return map[string]any{"input_tokens": 12, "cache_read_input_tokens": 1000 * f.turns, "output_tokens": 30}
-}
-
-// permission waits for "1" (allow) or Esc / "2" (decline).
-func (f *fake) permission() (bool, error) {
-	for {
-		c, err := f.in.ReadByte()
-		if err != nil {
-			return false, err
-		}
-		switch c {
-		case '1', 'y':
-			return true, nil
-		case '2', 'n':
-			return false, nil
-		case 0x1b:
-			// A lone Esc declines; an arrow key is a sequence and is skipped.
-			if f.in.Buffered() > 0 {
-				if next, _ := f.in.Peek(1); len(next) == 1 && (next[0] == '[' || next[0] == 'O') {
-					f.skipEscape()
-					continue
-				}
-			}
-			return false, nil
-		}
-	}
 }
 
 func claudeDir() string {

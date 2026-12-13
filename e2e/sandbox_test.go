@@ -112,9 +112,11 @@ func TestSandboxFlow(t *testing.T) {
 		t.Errorf("send_task while blocked: %v", e)
 	}
 	s.call("respond", map[string]any{"worker": worker, "answer": "no"}, false)
+	// Declined: Claude Code stops the turn with no answer; that is done
+	// (interrupted), not stalled.
 	after := s.waitFor(worker, time.Minute)
 	if r, _ := after["result"].(map[string]any); after["status"] != "done" || r == nil ||
-		r["answer"] != "FAKE-RESULT: git push was declined" {
+		r["interrupted"] != true || r["answer"] != "" {
 		t.Fatalf("after respond no: %v", after)
 	}
 
@@ -124,13 +126,15 @@ func TestSandboxFlow(t *testing.T) {
 	if b := s.waitFor(worker, time.Minute); b["status"] != "blocked" {
 		t.Fatalf("expected a permission prompt again: %v", b)
 	}
-	s.call("respond", map[string]any{"worker": worker, "answer": "yes"}, false)
+	if r := s.call("respond", map[string]any{"worker": worker, "answer": "yes"}, false); r["option"] != "1. Yes" || r["sent"] != "keys: enter" {
+		t.Fatalf("respond yes: %v", r)
+	}
 	allowed := s.waitFor(worker, time.Minute)
 	if r, _ := allowed["result"].(map[string]any); allowed["status"] != "done" || r == nil ||
 		r["answer"] != "FAKE-RESULT: git push allowed, exit code 0" || r["task_id"] != float64(3) {
 		t.Fatalf("after respond yes: %v", allowed)
 	}
-	if r := s.call("get_result", map[string]any{"worker": worker, "task_id": 2}, false); r["answer"] != "FAKE-RESULT: git push was declined" {
+	if r := s.call("get_result", map[string]any{"worker": worker, "task_id": 2}, false); r["interrupted"] != true {
 		t.Errorf("get_result for task 2: %v", r)
 	}
 
@@ -157,7 +161,7 @@ func TestSandboxFlow(t *testing.T) {
 	if e := s.call("respond", map[string]any{"worker": worker, "answer": "7"}, true); e["code"] != "invalid_args" {
 		t.Fatalf("an option that is not on screen: %v", e)
 	}
-	if r := s.call("respond", map[string]any{"worker": worker, "answer": "2"}, false); r["option"] != "2. Beta" {
+	if r := s.call("respond", map[string]any{"worker": worker, "answer": "2"}, false); r["option"] != "2. Beta" || r["sent"] != "keys: down enter" {
 		t.Fatalf("respond 2: %v", r)
 	}
 	if r, _ := s.waitFor(worker, time.Minute)["result"].(map[string]any); r == nil || r["answer"] != "FAKE-RESULT: picked option 2" {

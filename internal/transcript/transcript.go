@@ -110,6 +110,10 @@ type Turn struct {
 	// task-notification and no kill for them). A turn that ends with some
 	// pending ended early: its last message is not the final report.
 	PendingBackground []string
+	// Interrupted is true when the turn was stopped from outside: a
+	// permission prompt declined with Esc, or an interrupt. Claude Code then
+	// waits for the next prompt without an answer.
+	Interrupted bool
 
 	background []bgTask
 
@@ -172,6 +176,7 @@ func (t Turn) Merge(next Turn) Turn {
 		t.LastUsage = next.LastUsage
 	}
 	t.PendingBackground = append(append([]string{}, t.PendingBackground...), next.PendingBackground...)
+	t.Interrupted = next.Interrupted
 	t.DurationMs += next.DurationMs
 	t.Finished = next.Finished
 	return t
@@ -234,6 +239,9 @@ func Parse(r io.Reader) ([]Turn, error) {
 					// the answer is what it writes from there on.
 					if noteBackground(e, finished, taskTool) {
 						textSinceTool = textSinceTool[:0]
+					}
+					if cur != nil && isInterrupt(e) {
+						cur.Interrupted = true
 					}
 				case cur == nil:
 				case e.Type == "assistant":
@@ -462,6 +470,36 @@ func isPrompt(e Entry) bool {
 var markupPrefixes = []string{
 	"<command-", "<local-command-", "<bash-", "<system-reminder>", "<task-notification>",
 	"<user-prompt-submit-hook>", "<user-memory-input>", "<local-command-caveat>",
+	interruptPrefix,
+}
+
+// interruptPrefix starts the record Claude Code writes when a turn is
+// stopped: "[Request interrupted by user]" or "... for tool use]".
+const interruptPrefix = "[Request interrupted by user"
+
+// isInterrupt reports whether a user record is Claude Code's interrupt note.
+func isInterrupt(e Entry) bool {
+	if e.IsMeta {
+		return false
+	}
+	var m message
+	if json.Unmarshal(e.Message, &m) != nil {
+		return false
+	}
+	var s string
+	if json.Unmarshal(m.Content, &s) == nil {
+		return strings.HasPrefix(strings.TrimSpace(s), interruptPrefix)
+	}
+	var blocks []block
+	if json.Unmarshal(m.Content, &blocks) != nil {
+		return false
+	}
+	for _, b := range blocks {
+		if b.Type == "text" && strings.HasPrefix(strings.TrimSpace(b.Text), interruptPrefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // pastedRe matches the wrapper Claude Code (2.1.346) puts around pasted

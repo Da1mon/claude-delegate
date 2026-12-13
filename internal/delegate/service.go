@@ -772,9 +772,16 @@ func (s *Service) Wait(ctx context.Context, id string, timeout time.Duration, ma
 			sleepUntil(ctx, s.poll, deadline)
 		case rerr == nil && (r.Finished || r.Answer != ""):
 			out.Status, out.Result = StatusDone, &r
-			if !r.Finished {
+			if !r.Finished && !r.Interrupted {
 				out.Hint = "The transcript is still being written: if the answer looks incomplete, call get_result."
 			}
+			return out, nil
+		case rerr == nil && r.Interrupted:
+			// Declined with no (Esc) or interrupted: Claude Code stops the
+			// turn and waits for the next prompt, with no answer.
+			out.Status, out.Result = StatusDone, &r
+			out.Hint = "The task was stopped (a permission prompt answered no, or an interrupt): the worker wrote no report " +
+				"and waits for the next task. Send a follow-up with send_task if it should go on another way."
 			return out, nil
 		default:
 			// No answer to this task: the turn may still be flushing, or the
@@ -840,7 +847,10 @@ type Result struct {
 	// report yet.
 	Interim           bool     `json:"interim,omitempty"`
 	BackgroundPending []string `json:"background_pending,omitempty"`
-	TranscriptPath    string   `json:"transcript_path"`
+	// Interrupted is true when the task was stopped from outside (a
+	// permission prompt answered no, an interrupt): it has no report.
+	Interrupted    bool   `json:"interrupted,omitempty"`
+	TranscriptPath string `json:"transcript_path"`
 }
 
 // Result reads task taskID (0 = the last) of a worker from its transcript.
@@ -892,6 +902,7 @@ func (s *Service) Result(_ context.Context, id string, taskID, maxChars int) (Re
 		Tools: turn.ToolCalls, OutputTokens: turn.Usage.OutputTokens,
 		InputTokens: turn.Usage.InputTokens, CacheCreation: turn.Usage.CacheCreationInputTokens, CacheRead: turn.Usage.CacheReadInputTokens, DurationMs: turn.DurationMs,
 		ContextTokens: turn.LastUsage.Context(), Interim: turn.Interim(), BackgroundPending: turn.PendingBackground,
+		Interrupted:    turn.Interrupted,
 		TranscriptPath: path,
 	}, nil
 }
@@ -935,44 +946,60 @@ func (s *Service) Respond(ctx context.Context, id, answer string, keys []string)
 		}
 	}
 	var sent, option string
+	before := s.screen(ctx, w.Terminal, 0)
 	a := strings.TrimSpace(strings.ToLower(answer))
 	yes := a == "yes" || a == "y" || a == "да"
 	digit := len(a) == 1 && a[0] >= '1' && a[0] <= '9'
+	var pick []string
 	if len(keys) == 0 && (yes || digit) {
-		// Press an option only on the dialog the orchestrator means: the
+		// Pick an option only on the dialog the orchestrator means: the
 		// screen must show it, and "yes" must be option 1 labelled Yes.
-		screen := tail(s.screen(ctx, w.Terminal, 0), 40)
-		opts := dialogOptions(screen)
+		// The highlight is moved to it with the arrows and Enter confirms
+		// it, as a person would: a digit alone does not confirm in every
+		// Claude Code dialog.
+		screen := tail(before, 40)
+		d := dialogOptions(screen)
 		n := 1
 		if digit {
 			n = int(a[0] - '0')
 		}
-		label, ok := opts[n]
-		if !ok || (yes && !yesLabel.MatchString(label)) {
-			what := fmt.Sprintf("no option %d", n)
-			if yes {
-				what = "no option 1 labelled Yes"
-			}
+		label, ok := d.options[n]
+		problem := ""
+		switch {
+		case !ok && yes:
+			problem = "no option 1"
+		case !ok:
+			problem = fmt.Sprintf("no option %d", n)
+		case yes && !yesLabel.MatchString(label):
+			problem = "no option 1 labelled Yes"
+		case d.highlighted == 0:
+			problem = "no highlighted option"
+		}
+		if problem != "" {
 			return RespondResult{}, &Error{Code: CodeInvalidArgs,
-				Message: "the dialog on the worker's screen has " + what,
+				Message: "the dialog on the worker's screen has " + problem,
 				Hint:    "Read the screen: answer with the number of the option you mean, no (Esc), or keys.",
 				Screen:  screen}
 		}
 		option = fmt.Sprintf("%d. %s", n, label)
+		for i := d.highlighted; i < n; i++ {
+			pick = append(pick, "down")
+		}
+		for i := d.highlighted; i > n; i-- {
+			pick = append(pick, "up")
+		}
+		pick = append(pick, "enter")
 	}
 	switch {
 	case len(keys) > 0:
 		sent = "keys: " + strings.Join(keys, " ")
 		err = s.api.Keys(ctx, w.Terminal, keys)
-	case yes:
-		sent = "1"
-		err = s.api.Keys(ctx, w.Terminal, []string{"1"})
+	case yes || digit:
+		sent = "keys: " + strings.Join(pick, " ")
+		err = s.api.Keys(ctx, w.Terminal, pick)
 	case a == "no" || a == "n" || a == "нет":
 		sent = "esc"
 		err = s.api.Keys(ctx, w.Terminal, []string{"esc"})
-	case digit:
-		sent = a
-		err = s.api.Keys(ctx, w.Terminal, []string{a})
 	case a == "":
 		return RespondResult{}, errf(CodeInvalidArgs, "", "answer or keys is required")
 	case t.Status.Kind == "permission":
@@ -987,25 +1014,52 @@ func (s *Service) Respond(ctx context.Context, id, answer string, keys []string)
 	if err != nil {
 		return RespondResult{}, fromHC(err, id)
 	}
-	t, err = s.api.Get(ctx, w.Terminal)
+	t, err = s.afterAnswer(ctx, w.Terminal, before)
 	if err != nil {
 		return RespondResult{}, fromHC(err, id)
 	}
 	return RespondResult{Worker: id, Sent: sent, Option: option, Status: statusOf(t)}, nil
 }
 
+// answerSettle bounds how long respond waits for the answered dialog to go.
+var answerSettle = 2 * time.Second
+
+// afterAnswer waits briefly until the answered dialog is gone (the status
+// leaves blocked, or the screen changes), so that a wait right after
+// respond does not report the same question again.
+func (s *Service) afterAnswer(ctx context.Context, terminal, before string) (hc.Terminal, error) {
+	deadline := time.Now().Add(answerSettle)
+	for {
+		t, err := s.api.Get(ctx, terminal)
+		if err != nil || statusOf(t) != StatusBlocked || time.Now().After(deadline) {
+			return t, err
+		}
+		if s.screen(ctx, terminal, 0) != before {
+			return t, nil
+		}
+		sleepUntil(ctx, 100*time.Millisecond, deadline)
+	}
+}
+
 var (
 	// optionRe is one numbered option of a Claude Code dialog, the
 	// highlighted one marked with ❯ (or > / ›).
-	optionRe = regexp.MustCompile(`^\s*(?:[❯›>]\s*)?([1-9])\.\s+(\S.*?)\s*$`)
-	yesLabel = regexp.MustCompile(`(?i)^yes\b`)
+	optionRe    = regexp.MustCompile(`^\s*(?:[❯›>]\s*)?([1-9])\.\s+(\S.*?)\s*$`)
+	yesLabel    = regexp.MustCompile(`(?i)^yes\b`)
+	highlightRe = regexp.MustCompile(`^\s*[❯›>]`)
 )
 
-// dialogOptions returns the numbered options of the last dialog on screen.
-// An option 1 starts a new dialog, so options of an older one in the
-// scrollback are dropped.
-func dialogOptions(screen string) map[int]string {
-	opts := map[int]string{}
+// dialog is the numbered options of a dialog and the highlighted one (0
+// when none is marked).
+type dialog struct {
+	options     map[int]string
+	highlighted int
+}
+
+// dialogOptions returns the last dialog on screen. An option 1 starts a new
+// dialog, so options of an older one in the scrollback are dropped.
+func dialogOptions(screen string) dialog {
+	d := dialog{options: map[int]string{}}
 	for _, l := range strings.Split(screen, "\n") {
 		m := optionRe.FindStringSubmatch(l)
 		if m == nil {
@@ -1013,11 +1067,14 @@ func dialogOptions(screen string) map[int]string {
 		}
 		n := int(m[1][0] - '0')
 		if n == 1 {
-			opts = map[int]string{}
+			d = dialog{options: map[int]string{}}
 		}
-		opts[n] = m[2]
+		d.options[n] = m[2]
+		if highlightRe.MatchString(l) {
+			d.highlighted = n
+		}
 	}
-	return opts
+	return d
 }
 
 // kilo writes a token count as 123k.

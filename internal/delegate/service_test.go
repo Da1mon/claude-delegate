@@ -167,6 +167,7 @@ func newEnv(t *testing.T, api *fakeAPI) env {
 	svc.pause = time.Millisecond
 	svc.poll = 5 * time.Millisecond
 	settleTime = 50 * time.Millisecond
+	answerSettle = 20 * time.Millisecond
 	return env{svc: svc, api: api, store: store, claude: cfg.ClaudeDir, proj: proj}
 }
 
@@ -476,14 +477,16 @@ func TestRespond(t *testing.T) {
 		t.Fatalf("not blocked: %v", err)
 	}
 	f.term.Status.State = "blocked"
-	cases := map[string]struct{ key, option string }{
-		"yes": {"1", "1. Yes"}, "Да": {"1", "1. Yes"}, "no": {"esc", ""},
-		"2": {"2", "2. Yes, and don't ask again for git push commands"},
+	// The highlight moves to the option with the arrows; Enter confirms.
+	cases := map[string]struct{ keys, option string }{
+		"yes": {"enter", "1. Yes"}, "Да": {"enter", "1. Yes"}, "no": {"esc", ""},
+		"2": {"down enter", "2. Yes, and don't ask again for git push commands"},
+		"3": {"down down enter", "3. No, and tell Claude what to do differently (esc)"},
 	}
 	for answer, want := range cases {
 		f.keys = nil
 		r, err := e.svc.Respond(ctx, "w", answer, nil)
-		if err != nil || len(f.keys) != 1 || f.keys[0][0] != want.key || r.Option != want.option || r.Status != StatusBlocked {
+		if err != nil || len(f.keys) != 1 || strings.Join(f.keys[0], " ") != want.keys || r.Option != want.option || r.Status != StatusBlocked {
 			t.Errorf("%q: keys=%v r=%+v err=%v", answer, f.keys, r, err)
 		}
 	}
@@ -493,12 +496,17 @@ func TestRespond(t *testing.T) {
 	if _, err := e.svc.Respond(ctx, "w", "4", nil); !errors.As(err, &de) || de.Code != CodeInvalidArgs || !strings.Contains(de.Screen, "git push") {
 		t.Errorf("option 4 is not on screen: %v", err)
 	}
-	f.screens, f.reads = []string{"Which file?\n❯ 1. a.go\n  2. b.go\n"}, 0
+	f.screens, f.reads = []string{"Which file?\n  1. a.go\n  2. b.go\n❯ 3. c.go\n"}, 0
 	if _, err := e.svc.Respond(ctx, "w", "yes", nil); CodeOf(err) != CodeInvalidArgs {
 		t.Errorf("yes on a menu without Yes: %v", err)
 	}
-	if r, err := e.svc.Respond(ctx, "w", "2", nil); err != nil || r.Option != "2. b.go" {
-		t.Errorf("option 2 of the menu: %+v %v", r, err)
+	if r, err := e.svc.Respond(ctx, "w", "1", nil); err != nil || r.Option != "1. a.go" || r.Sent != "keys: up up enter" {
+		t.Errorf("option 1 of the menu, from 3: %+v %v", r, err)
+	}
+	f.keys = f.keys[:1]
+	f.screens, f.reads = []string{"Pick\n  1. Yes\n  2. No\n"}, 0
+	if _, err := e.svc.Respond(ctx, "w", "yes", nil); CodeOf(err) != CodeInvalidArgs {
+		t.Errorf("a dialog without a highlight: %v", err)
 	}
 	// An older dialog in the scrollback does not count.
 	f.screens, f.reads = []string{permissionScreen + "\n● Done.\n\nPick one\n❯ 1. Retry\n"}, 0

@@ -282,11 +282,49 @@ func TestStartupDialogsAreAnsweredOnce(t *testing.T) {
 }
 
 func TestDialogOptions(t *testing.T) {
-	opts := dialogOptions("Old\n❯ 1. Yes\n  2. No\nNew question\n  1. Alpha\n› 2. Beta  \n> 3. Gamma\n4.5 is not an option\n")
-	if len(opts) != 3 || opts[1] != "Alpha" || opts[2] != "Beta" || opts[3] != "Gamma" {
-		t.Fatalf("opts = %v", opts)
+	d := dialogOptions("Old\n❯ 1. Yes\n  2. No\nNew question\n  1. Alpha\n› 2. Beta  \n  3. Gamma\n4.5 is not an option\n")
+	if len(d.options) != 3 || d.options[1] != "Alpha" || d.options[2] != "Beta" || d.options[3] != "Gamma" || d.highlighted != 2 {
+		t.Fatalf("dialog = %+v", d)
+	}
+	if d := dialogOptions("Pick\n  1. A\n  2. B\n"); d.highlighted != 0 {
+		t.Fatalf("no highlight = %+v", d)
 	}
 	if kilo(1499) != "1k" || kilo(1500) != "2k" || kilo(0) != "0k" {
 		t.Error("kilo")
+	}
+}
+
+// A permission prompt answered no: Claude Code stops the turn without an
+// answer. That is done (declined), not stalled.
+func TestWaitAfterDeclinedPrompt(t *testing.T) {
+	f := &fakeAPI{}
+	e := newEnv(t, f)
+	w := seed(t, e, "w")
+	e.svc.cfg.StallGrace = time.Hour
+	f.onSend = func(f *fakeAPI) { f.term.Status = hc.Status{State: "done"} }
+	ctx := context.Background()
+	if _, err := e.svc.Send(ctx, "w", "push it", false); err != nil {
+		t.Fatal(err)
+	}
+	appendRecords(t, e, w, prompt("push it"),
+		map[string]any{"type": "assistant", "message": map[string]any{"role": "assistant", "content": []any{
+			map[string]any{"type": "tool_use", "id": "t1", "name": "Bash", "input": map[string]any{"command": "git push"}}}}},
+		map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "tool_result", "tool_use_id": "t1", "content": "The user doesn't want to proceed with this tool use."}}}},
+		map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": []any{
+			map[string]any{"type": "text", "text": "[Request interrupted by user for tool use]"}}}})
+	wr, err := e.svc.Wait(ctx, "w", 2*time.Second, 0)
+	if err != nil || wr.Status != StatusDone || wr.Result == nil || !wr.Result.Interrupted || !strings.Contains(wr.Hint, "stopped") {
+		t.Fatalf("wait = %+v, %v", wr, err)
+	}
+	// The interrupt note is not a task of its own: the next task maps to
+	// its own turn.
+	f.term.Status = hc.Status{State: "idle"}
+	if _, err := e.svc.Send(ctx, "w", "then commit", false); err != nil {
+		t.Fatal(err)
+	}
+	appendRecords(t, e, w, prompt("then commit"), reply("m9", "committed", 10), turnEnd)
+	if r, err := e.svc.Result(ctx, "w", 0, 0); err != nil || r.Answer != "committed" || r.Interrupted {
+		t.Fatalf("next result = %+v, %v", r, err)
 	}
 }
