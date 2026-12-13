@@ -2,7 +2,7 @@ PREFIX  ?= $(HOME)/.local
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: build test lint e2e install check
+.PHONY: build test lint e2e sandbox install check
 
 build:
 	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/delegate ./cmd/delegate
@@ -18,6 +18,11 @@ lint:
 # Runs a real Claude Code worker in Herdr Core. Uses your Claude quota.
 e2e: build
 	go test -tags e2e -count=1 -timeout 15m -v ./e2e/...
+
+# Installs with install.sh into a temporary HOME and runs the MCP flow with a
+# fake claude and a private Herdr Core. No model, no API key, no real configs.
+sandbox:
+	./scripts/sandbox-test.sh
 
 check: lint test
 

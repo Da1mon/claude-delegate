@@ -1,0 +1,43 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write     # build provenance
+  attestations: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Check the tag's branch
+        # Stable tags (vX.Y.Z) only from main; pre-releases (vX.Y.Z-rc.N) from staging or main.
+        run: |
+          case "$GITHUB_REF_NAME" in *-*) allowed="main staging" ;; *) allowed="main" ;; esac
+          for b in $allowed; do
+            git fetch -q origin "$b"
+            if git merge-base --is-ancestor "$GITHUB_SHA" "origin/$b"; then echo "on $b"; exit 0; fi
+          done
+          echo "::error::$GITHUB_REF_NAME is not on: $allowed"; exit 1
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - run: go test -race ./...
+      - run: ./scripts/build-release.sh "${GITHUB_REF_NAME}"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/checksums.txt
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --target "$GITHUB_SHA" \
+            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag $pre

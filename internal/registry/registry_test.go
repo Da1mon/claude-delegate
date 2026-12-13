@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -35,7 +36,7 @@ func TestStore(t *testing.T) {
 		t.Fatal("no tasks yet")
 	}
 	st, err := os.Stat(path)
-	if err != nil || st.Mode().Perm() != 0o600 {
+	if err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0o600) {
 		t.Fatalf("file mode = %v, %v", st.Mode(), err)
 	}
 	// A failing update changes nothing.
@@ -93,7 +94,7 @@ func TestCorruptFile(t *testing.T) {
 func TestDefaultPath(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", "/x/state")
 	p, err := DefaultPath()
-	if err != nil || p != "/x/state/claude-delegate/workers.json" {
+	if err != nil || filepath.ToSlash(p) != "/x/state/claude-delegate/workers.json" {
 		t.Fatalf("%q %v", p, err)
 	}
 }
@@ -101,7 +102,7 @@ func TestDefaultPath(t *testing.T) {
 func TestDefaultPathOverride(t *testing.T) {
 	t.Setenv("DELEGATE_STATE_DIR", "/x/delegate")
 	p, err := DefaultPath()
-	if err != nil || p != "/x/delegate/workers.json" {
+	if err != nil || filepath.ToSlash(p) != "/x/delegate/workers.json" {
 		t.Fatalf("%q %v", p, err)
 	}
 }

@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"flag"
 	"fmt"
 	"log"
 	"os"
@@ -21,12 +20,35 @@ import (
 
 var version = "dev"
 
+const usage = `delegate: an MCP server that runs Claude Code workers with Code Mode in Herdr Core.
+
+Usage:
+  delegate                       serve MCP over stdio (Claude Desktop starts it this way)
+  delegate setup [flags]         add delegate to Claude Desktop, turn on Code Mode (shows a diff, backs files up)
+  delegate uninstall [flags]     remove delegate from Claude Desktop (and Code Mode unless --keep-code-mode)
+  delegate doctor                check prerequisites: Claude Code, Herdr Core, Claude Desktop config
+  delegate version               print the version
+`
+
 func main() {
-	showVersion := flag.Bool("version", false, "print the version and exit")
-	flag.Parse()
-	if *showVersion {
-		fmt.Println(version)
-		return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "setup", "install":
+			os.Exit(cmdSetup(os.Args[2:]))
+		case "uninstall":
+			os.Exit(cmdUninstall(os.Args[2:]))
+		case "doctor":
+			os.Exit(cmdDoctor(os.Args[2:]))
+		case "version", "--version", "-version", "-V":
+			fmt.Println(version)
+			return
+		case "help", "--help", "-help", "-h":
+			fmt.Print(usage)
+			return
+		default:
+			fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", os.Args[1], usage)
+			os.Exit(2)
+		}
 	}
 	log.SetOutput(os.Stderr) // stdout carries the MCP protocol
 	log.SetPrefix("delegate: ")
