@@ -535,6 +535,10 @@ func TestHelpers(t *testing.T) {
 	if got := tail("a\n\nb\nc\n", 2); got != "b\nc" {
 		t.Errorf("tail = %q", got)
 	}
+	rules := "Bash command\n" + strings.Repeat("╌", 200) + "\n git push\n" + strings.Repeat("─", 150) + " delegate: w ─"
+	if got := tail(rules, 10); got != "Bash command\n git push\n── delegate: w ─" {
+		t.Errorf("tail = %q", got)
+	}
 	if s, cut := truncate("привет", 3); !cut || !strings.HasPrefix(s, "при") {
 		t.Errorf("truncate = %q %v", s, cut)
 	}

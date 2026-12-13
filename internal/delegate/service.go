@@ -743,14 +743,39 @@ func lineWith(text, mark string) string {
 func tail(text string, n int) string {
 	var lines []string
 	for _, l := range strings.Split(text, "\n") {
+		l = strings.TrimRight(squeezeRules(l), " ")
 		if strings.TrimSpace(l) != "" {
-			lines = append(lines, strings.TrimRight(l, " "))
+			lines = append(lines, l)
 		}
 	}
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, "\n")
+}
+
+// squeezeRules drops the long box-drawing rules Claude Code draws across the
+// screen: they cost the orchestrator tokens and carry nothing. A line that is
+// only a rule becomes empty; a rule inside a line shrinks to "──".
+func squeezeRules(l string) string {
+	var b strings.Builder
+	run := 0
+	for _, r := range l {
+		if r >= 0x2500 && r <= 0x257F {
+			run++
+			if run <= 2 {
+				b.WriteRune('─')
+			}
+			continue
+		}
+		run = 0
+		b.WriteRune(r)
+	}
+	out := b.String()
+	if strings.Trim(out, "─ ") == "" {
+		return ""
+	}
+	return out
 }
 
 func truncate(s string, n int) (string, bool) {
