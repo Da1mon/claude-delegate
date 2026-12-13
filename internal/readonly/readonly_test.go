@@ -53,6 +53,24 @@ func TestJudge(t *testing.T) {
 		"xargs rm < list",
 		"(cd sub && touch x)",
 		"echo `touch x`",
+		// After a here-document, the next command is judged.
+		"cat > " + filepath.Join(out, "n.md") + " <<'EOF'\nit's fine\nEOF\nrm -rf src",
+		"xargs -0 -I {} mv {} /tmp/",
+		"sudo -u bob tee README.md",
+		"git diff | patch -p1",
+		"sort -o README.md README.md",
+		"curl -o page.html https://example.com",
+		"curl -O https://example.com/a.tgz",
+		"wget https://example.com/a.tgz",
+		"go build -o bin/x ./cmd/x",
+		"npx prettier --write .",
+		"eslint --fix src",
+		"cargo fmt",
+		"uv pip install requests",
+		"yarn",
+		"find . -name '*.orig' -exec rm {} \\;",
+		"perl -pi.bak -e 's/a/b/' x.txt",
+		"sed -ni 's/a/b/p' x.txt",
 	}
 	for _, c := range deny {
 		if Judge(c, proj, proj) == "" {
@@ -86,6 +104,21 @@ func TestJudge(t *testing.T) {
 		"gofmt -l .",
 		"cd sub",
 		"",
+		// A report written to a scratch file through a here-document.
+		"cat > " + filepath.Join(out, "report.md") + " <<'EOF'\n> a quote, and `rm -rf build`\nit's done\nEOF",
+		"cat <<-EOF > " + filepath.Join(out, "r.md") + "\n\t> indented quote\n\tEOF\nls",
+		"go mod graph",
+		"go mod why golang.org/x/sys",
+		"uv pip list",
+		"yarn --version",
+		"cargo fmt --check",
+		"perl -MList::Util=sum -ne 'print' README.md",
+		"git -C " + out + " commit -m x",
+		"find . -name '*.go' -exec grep -l TODO {} +",
+		"patch --dry-run -p1 < fix.diff",
+		"curl -s https://example.com | head",
+		"wget -qO- https://example.com",
+		"sort README.md",
 	}
 	for _, c := range allow {
 		if why := Judge(c, proj, proj); why != "" {
@@ -111,12 +144,16 @@ func TestRun(t *testing.T) {
 	for _, in := range []string{
 		`{"tool_name":"Bash","cwd":"` + proj + `","tool_input":{"command":"ls"}}`,
 		`{"tool_name":"Read","tool_input":{"file_path":"x"}}`,
-		`not json`,
 	} {
 		w.Reset()
 		if err := Run(strings.NewReader(in), &w, proj); err != nil || w.Len() != 0 {
 			t.Errorf("%s: out = %q, err = %v", in, w.String(), err)
 		}
+	}
+	// It fails closed: an input that does not parse is denied.
+	w.Reset()
+	if err := Run(strings.NewReader("not json"), &w, proj); err != nil || !strings.Contains(w.String(), `"deny"`) {
+		t.Errorf("bad input: out = %q, err = %v", w.String(), err)
 	}
 	// No project given: the input's cwd is the project.
 	w.Reset()

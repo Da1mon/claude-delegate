@@ -60,6 +60,9 @@ type Terminal struct {
 	Turn     uint64            `json:"turn"`
 	ExitCode *int              `json:"exit_code"`
 	Labels   map[string]string `json:"labels"`
+	// StatusMs is when the program last reported a status: a new dialog
+	// (blocked again) changes it.
+	StatusMs *int64 `json:"status_ms"`
 }
 
 // RunParams are the parameters of terminal.run.

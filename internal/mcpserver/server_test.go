@@ -73,7 +73,7 @@ func TestTools(t *testing.T) {
 		}
 	}
 	init := cs.InitializeResult()
-	for _, want := range []string{"read_only", "context_tokens", "interim", "stalled", "run_in_background"} {
+	for _, want := range []string{"read_only", "context_tokens", "interim", "stalled", "delegate wait"} {
 		if !strings.Contains(init.Instructions, want) {
 			t.Errorf("instructions lack %q", want)
 		}
@@ -82,6 +82,9 @@ func TestTools(t *testing.T) {
 
 func TestQuote(t *testing.T) {
 	if q := quote("/Users/me/My Apps/delegate"); q != `'/Users/me/My Apps/delegate'` {
+		t.Errorf("quote = %s", q)
+	}
+	if q := quote("/Apps (1)/delegate"); q != `'/Apps (1)/delegate'` {
 		t.Errorf("quote = %s", q)
 	}
 	if q := quote("/usr/local/bin/delegate"); q != "/usr/local/bin/delegate" {

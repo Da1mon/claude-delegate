@@ -21,9 +21,9 @@ type Task struct {
 	// sent: the task's own turn is the first matching prompt from there.
 	TurnIndex int       `json:"turn_index"`
 	SentAt    time.Time `json:"sent_at"`
-	// InterimSeen is set once wait has reported the task's result as
-	// interim: the next wait holds until the worker goes on.
-	InterimSeen bool `json:"interim_seen,omitempty"`
+	// InterimSeen identifies the interim answer wait has already reported
+	// for the task: the next wait holds until the worker goes on.
+	InterimSeen string `json:"interim_seen,omitempty"`
 }
 
 // Worker is a handle: one interactive Claude Code session in one terminal.

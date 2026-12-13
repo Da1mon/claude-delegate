@@ -257,7 +257,7 @@ func readOnly(t *testing.T, s *session, dir string) {
 		t.Fatalf("hooks: %+v", settings.Hooks)
 	}
 	hook := pre[0].Hooks[0].Command
-	if !strings.HasPrefix(hook, s.bin) || !strings.HasSuffix(hook, " hook read-only") {
+	if !strings.HasPrefix(hook, s.bin) || !strings.HasSuffix(hook, " hook read-only || exit 2") {
 		t.Fatalf("hook command %q does not run the installed binary %s", hook, s.bin)
 	}
 	run := func(command string) string {

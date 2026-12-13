@@ -66,8 +66,10 @@ func ProfileSettingsJSON(profile, self string) (string, error) {
 			"PreToolUse": []any{map[string]any{
 				"matcher": "Bash",
 				"hooks": []any{map[string]any{
-					"type":    "command",
-					"command": shellQuote(self) + " hook read-only",
+					"type": "command",
+					// Exit 2 blocks the call: a hook that cannot run (the
+					// binary moved) must not let writes through.
+					"command": shellQuote(self) + " hook read-only || exit 2",
 					"timeout": 10,
 				}},
 			}},

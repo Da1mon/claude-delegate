@@ -226,3 +226,32 @@ func TestBackgroundTruncatedTranscript(t *testing.T) {
 		t.Fatalf("pending = %q", p)
 	}
 }
+
+// A notification for work an earlier task started does not replace the
+// current task's answer, and subagent records do not touch the turn.
+func TestNotificationOfAnEarlierTask(t *testing.T) {
+	in := `{"type":"user","message":{"role":"user","content":"start the server"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"s1","name":"Bash","input":{"command":"npm run dev","run_in_background":true}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"s1","content":"Command running in background with ID: srv"}]}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"server started"}]}}
+{"type":"system","subtype":"turn_duration","durationMs":10}
+{"type":"user","message":{"role":"user","content":"count the files"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"42 files"}]}}
+{"type":"system","subtype":"turn_duration","durationMs":10}
+{"type":"user","message":{"role":"user","content":"<task-notification>\n<task-id>srv</task-id>\n<status>completed</status>\n</task-notification>"}}
+{"type":"user","isSidechain":true,"message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+`
+	turns, err := Parse(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 2 {
+		t.Fatalf("turns = %d", len(turns))
+	}
+	if turns[0].Interim() {
+		t.Errorf("the server's end clears turn 1: %v", turns[0].PendingBackground)
+	}
+	if t2 := turns[1]; t2.Answer != "42 files" || !t2.Finished || t2.Interrupted {
+		t.Errorf("turn 2 = %+v", t2)
+	}
+}

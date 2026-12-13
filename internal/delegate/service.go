@@ -7,6 +7,8 @@ package delegate
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -380,6 +382,12 @@ func (s *Service) Start(ctx context.Context, p StartParams) (WorkerInfo, error) 
 		_ = s.api.Remove(ctx, old.Terminal)
 	}
 
+	if profile == ProfileReadOnly {
+		if st, err := os.Stat(s.cfg.Self); err != nil || st.IsDir() {
+			return WorkerInfo{}, errf(CodeInternal, "Reinstall delegate (delegate doctor shows where it is).",
+				"the read-only profile runs this binary as its hook, but %q is not there", s.cfg.Self)
+		}
+	}
 	settings, err := ProfileSettingsJSON(profile, s.cfg.Self)
 	if err != nil {
 		return WorkerInfo{}, errf(CodeInternal, "", "%v", err)
@@ -494,18 +502,24 @@ func (s *Service) awaitReady(ctx context.Context, w registry.Worker, budget time
 					Hint: "Ask the user. To trust it: respond with keys [\"down\",\"enter\"], then call wait; " +
 						"otherwise stop_worker.", Screen: screen}
 			}
+			answeredTrust = true
+			// Claim the dialog first: another process (the wait command)
+			// may be finishing the same startup.
+			if !s.claimStartup(w, func(m *registry.Worker) *bool { return &m.AnsweredTrust }) {
+				continue
+			}
 			if err := s.api.Keys(ctx, w.Terminal, []string{"down", "enter"}); err != nil {
 				return "", "", fromHC(err, w.ID)
 			}
-			answeredTrust = true
-			s.markStartup(w, func(m *registry.Worker) { m.AnsweredTrust = true })
 			continue
 		case strings.Contains(screen, markCodeModeConsent) && !answeredConsent:
+			answeredConsent = true
+			if !s.claimStartup(w, func(m *registry.Worker) *bool { return &m.AnsweredConsent }) {
+				continue
+			}
 			if err := s.api.Keys(ctx, w.Terminal, []string{"down", "enter"}); err != nil {
 				return "", "", fromHC(err, w.ID)
 			}
-			answeredConsent = true
-			s.markStartup(w, func(m *registry.Worker) { m.AnsweredConsent = true })
 			continue
 		}
 		if line := lineWith(screen, markCodeModeMissing); line != "" {
@@ -591,6 +605,14 @@ func (s *Service) Send(ctx context.Context, id, prompt string, force bool) (Send
 			Message: fmt.Sprintf("worker %q's context holds %s tokens, past the %s limit", id, kilo(used), kilo(s.cfg.ContextLimit)),
 			Hint: "Start a fresh worker for the folder (stop_worker, then start_worker) and give it a self-contained prompt with what it needs " +
 				"from the earlier tasks. Only for a small follow-up (one place, a few steps), send it here anyway with force: true."}
+	}
+	if last, ok := w.LastTask(); ok && !force {
+		if r, err := s.Result(ctx, id, last.ID, 200); err == nil && r.Interim {
+			return SendResult{}, errf(CodeWorkerBusy,
+				"Its background work ("+strings.Join(r.BackgroundPending, "; ")+") still runs, and the worker goes on with task "+
+					strconv.Itoa(last.ID)+" when it ends: call wait for that. If the work is meant to keep running (a server), send with force: true.",
+				"worker %q has not finished task %d", id, last.ID)
+		}
 	}
 	prompt = safePrompt(prompt)
 	turnIndex := s.turnCount(w)
@@ -695,7 +717,10 @@ func (s *Service) Wait(ctx context.Context, id string, timeout time.Duration, ma
 	out := WaitResult{Worker: id, TaskID: task.ID}
 	deadline := start.Add(timeout)
 	var settledSince time.Time // when the worker first looked settled with no answer
-	holding := hasTask && task.InterimSeen
+	// Holding: an earlier wait already reported this interim answer, so
+	// this one waits for the worker to go on instead of repeating it.
+	holding := func(r Result) bool { return hasTask && task.InterimSeen != "" && task.InterimSeen == interimKey(r) }
+	held := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return WaitResult{}, err
@@ -704,7 +729,7 @@ func (s *Service) Wait(ctx context.Context, id string, timeout time.Duration, ma
 		if left <= 0 {
 			out.Status, out.Elapsed = StatusTimeout, since()
 			switch {
-			case holding:
+			case held:
 				out.Hint = "The worker is idle while background work it started still runs; it goes on by itself when that ends. " +
 					"Call wait again, or take the interim answer with get_result if that work is meant to keep running (a server)."
 			case !settledSince.IsZero():
@@ -757,11 +782,11 @@ func (s *Service) Wait(ctx context.Context, id string, timeout time.Duration, ma
 		}
 
 		// Settled: idle or done. Read the task's answer.
-		r, rerr := s.settledResult(ctx, id, task.ID, maxChars)
+		r, rerr := s.settledResult(ctx, id, task.ID, maxChars, deadline)
 		switch {
 		case rerr == nil && r.Interim:
-			if !holding {
-				s.markInterimSeen(id, task.ID)
+			if !holding(r) {
+				s.markInterimSeen(id, task.ID, interimKey(r))
 				out.Status, out.Result = StatusDone, &r
 				out.Hint = "Interim answer: the worker ended its turn while background work it started still runs (" +
 					strings.Join(r.BackgroundPending, "; ") + "). It goes on by itself when that work ends: call wait again for the final report, " +
@@ -769,6 +794,7 @@ func (s *Service) Wait(ctx context.Context, id string, timeout time.Duration, ma
 				return out, nil
 			}
 			// Holding: the worker is idle until its background work ends.
+			held = true
 			sleepUntil(ctx, s.poll, deadline)
 		case rerr == nil && (r.Finished || r.Answer != ""):
 			out.Status, out.Result = StatusDone, &r
@@ -810,11 +836,16 @@ var settleTime = 5 * time.Second
 
 // settledResult reads the result, re-reading the local transcript briefly
 // until the turn's closing record is there.
-func (s *Service) settledResult(ctx context.Context, id string, taskID, maxChars int) (Result, error) {
+// It stops at limit (the caller's own deadline), and at once for a task
+// that was stopped (it has no closing record to wait for).
+func (s *Service) settledResult(ctx context.Context, id string, taskID, maxChars int, limit time.Time) (Result, error) {
 	deadline := time.Now().Add(settleTime)
+	if limit.Before(deadline) {
+		deadline = limit
+	}
 	for {
 		r, err := s.Result(ctx, id, taskID, maxChars)
-		if (err == nil && r.Finished) || time.Now().After(deadline) {
+		if (err == nil && (r.Finished || r.Interrupted)) || time.Now().After(deadline) {
 			return r, err
 		}
 		select {
@@ -996,6 +1027,13 @@ func (s *Service) pickOption(ctx context.Context, w registry.Worker, a string, y
 	var sent, option string
 	var t hc.Terminal
 	for try := 1; ; try++ {
+		cur, err := s.api.Get(ctx, w.Terminal)
+		if err != nil {
+			return RespondResult{}, fromHC(err, w.ID)
+		}
+		if try > 1 && statusOf(cur) != StatusBlocked {
+			return RespondResult{Worker: w.ID, Sent: sent, Option: option, Status: statusOf(cur)}, nil
+		}
 		before := s.screen(ctx, w.Terminal, 0)
 		var press []string
 		if yes || digit {
@@ -1039,12 +1077,16 @@ func (s *Service) pickOption(ctx context.Context, w registry.Worker, a string, y
 			return RespondResult{}, fromHC(err, w.ID)
 		}
 		var changed bool
-		var err error
 		t, changed, err = s.afterAnswer(ctx, w.Terminal, before)
 		if err != nil {
 			return RespondResult{}, fromHC(err, w.ID)
 		}
-		if changed || statusOf(t) != StatusBlocked || try >= answerTries {
+		// Press again only when nothing at all moved: the same blocked
+		// status (Herdr's status time unchanged) and the same dialog,
+		// command included. A second prompt, even for the same command,
+		// gets a new status time, and is never answered without being seen.
+		sameStatus := cur.StatusMs != nil && t.StatusMs != nil && *cur.StatusMs == *t.StatusMs
+		if changed || !sameStatus || statusOf(t) != StatusBlocked || try >= answerTries {
 			return RespondResult{Worker: w.ID, Sent: sent, Option: option, Status: statusOf(t)}, nil
 		}
 	}
@@ -1112,11 +1154,13 @@ func dialogOptions(screen string) dialog {
 	return d
 }
 
-// dialogSignature is the dialog at the end of the screen: its question (the
-// line above option 1) and its options, the highlight left out. With
-// no options on screen it is the last lines of the screen.
+// dialogSignature is the dialog at the end of the screen, the command it
+// asks about included: the lines from its top border (a full-width rule)
+// down to its last option, the highlight left out. The spinner and the rest
+// of the session above the border are not part of it. With no options on
+// screen it is the last lines of the screen.
 func dialogSignature(screen string) string {
-	lines := strings.Split(tail(screen, 40), "\n")
+	lines := strings.Split(screen, "\n")
 	first, last := -1, -1
 	for i, l := range lines {
 		if m := optionRe.FindStringSubmatch(l); m != nil {
@@ -1129,12 +1173,29 @@ func dialogSignature(screen string) string {
 	if first < 0 {
 		return tail(screen, 5)
 	}
+	top := max(first-40, 0)
+	for i := first - 1; i >= top; i-- {
+		if isRule(lines[i], '─') {
+			top = i + 1
+			break
+		}
+	}
 	var b strings.Builder
-	for _, l := range lines[max(first-1, 0) : last+1] {
+	for _, l := range lines[top : last+1] {
+		if isRule(l, '╌') || strings.TrimSpace(l) == "" {
+			continue
+		}
 		b.WriteString(strings.TrimSpace(highlightRe.ReplaceAllString(l, "")))
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+// isRule reports whether a line is a horizontal rule of r (with at most a
+// short label in it, as the dialog's border carries the worker's name).
+func isRule(l string, r rune) bool {
+	l = strings.TrimSpace(l)
+	return strings.Count(l, string(r)) >= 20 && strings.Count(l, string(r)) >= len([]rune(l))*2/3
 }
 
 // kilo writes a token count as 123k.
@@ -1187,19 +1248,33 @@ func (s *Service) Stop(ctx context.Context, id string) (StopResult, error) {
 
 // --- helpers
 
-// markStartup records an answered startup dialog in the registry.
-func (s *Service) markStartup(w registry.Worker, set func(*registry.Worker)) {
+// claimStartup marks a startup dialog answered in the registry, under its
+// lock, and reports whether this call did it: false when another process
+// already answered it (or the worker is gone), so only one presses keys.
+func (s *Service) claimStartup(w registry.Worker, flag func(*registry.Worker) *bool) bool {
+	claimed := false
 	_ = s.store.Update(func(m map[string]registry.Worker) error {
-		if cur, ok := m[w.ID]; ok && cur.SessionID == w.SessionID {
-			set(&cur)
-			m[w.ID] = cur
+		cur, ok := m[w.ID]
+		if !ok || cur.SessionID != w.SessionID || *flag(&cur) {
+			return nil
 		}
+		*flag(&cur) = true
+		m[w.ID] = cur
+		claimed = true
 		return nil
 	})
+	return claimed
 }
 
-// markInterimSeen records that wait has reported task's result as interim.
-func (s *Service) markInterimSeen(id string, task int) {
+// interimKey identifies one interim answer: a later, different interim
+// answer of the same task is reported again.
+func interimKey(r Result) string {
+	h := sha256.Sum256([]byte(r.Answer + "\x00" + strings.Join(r.BackgroundPending, "\x00")))
+	return hex.EncodeToString(h[:8])
+}
+
+// markInterimSeen records which interim answer of task wait has reported.
+func (s *Service) markInterimSeen(id string, task int, key string) {
 	_ = s.store.Update(func(m map[string]registry.Worker) error {
 		cur, ok := m[id]
 		if !ok {
@@ -1207,7 +1282,7 @@ func (s *Service) markInterimSeen(id string, task int) {
 		}
 		for i := range cur.Tasks {
 			if cur.Tasks[i].ID == task {
-				cur.Tasks[i].InterimSeen = true
+				cur.Tasks[i].InterimSeen = key
 			}
 		}
 		m[id] = cur

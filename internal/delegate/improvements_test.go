@@ -142,12 +142,16 @@ func TestWaitInterimThenFinal(t *testing.T) {
 		strings.Join(wr.Result.BackgroundPending, ",") != "Bash: Build everything" || !strings.Contains(wr.Hint, "Interim") {
 		t.Fatalf("first wait = %+v, %v", wr, err)
 	}
-	if got, _ := e.store.Get("w"); !got.Tasks[0].InterimSeen {
+	if got, _ := e.store.Get("w"); got.Tasks[0].InterimSeen == "" {
 		t.Fatal("the interim answer is not recorded as seen")
+	}
+	// A new task is refused while the build runs, unless forced.
+	f.term.Status = hc.Status{State: "idle"}
+	if _, err := e.svc.Send(ctx, "w", "something else", false); CodeOf(err) != CodeWorkerBusy || !strings.Contains(err.Error(), "Build everything") {
+		t.Fatalf("send during background work: %v", err)
 	}
 	// Second wait: the worker is idle while the build runs: hold, then
 	// timeout with a hint.
-	f.term.Status = hc.Status{State: "idle"}
 	wr, err = e.svc.Wait(ctx, "w", 50*time.Millisecond, 0)
 	if err != nil || wr.Status != StatusTimeout || !strings.Contains(wr.Hint, "background work") {
 		t.Fatalf("holding wait = %+v, %v", wr, err)
@@ -160,6 +164,18 @@ func TestWaitInterimThenFinal(t *testing.T) {
 	wr, err = e.svc.Wait(ctx, "w", time.Second, 0)
 	if err != nil || wr.Status != StatusDone || wr.Result == nil || wr.Result.Interim || wr.Result.Answer != "Build passed: 0 errors." {
 		t.Fatalf("final wait = %+v, %v", wr, err)
+	}
+	// Wait stays within its timeout even while the answer settles.
+	e.svc.cfg.StallGrace = time.Hour
+	settleTime = 5 * time.Second
+	defer func() { settleTime = 50 * time.Millisecond }()
+	if _, err := e.svc.Send(ctx, "w", "never answered", true); err != nil {
+		t.Fatal(err)
+	}
+	f.term.Status = hc.Status{State: "done"}
+	start := time.Now()
+	if wr, _ := e.svc.Wait(ctx, "w", 300*time.Millisecond, 0); wr.Status != StatusTimeout || time.Since(start) > time.Second {
+		t.Fatalf("wait overran its timeout: %v after %v", wr.Status, time.Since(start))
 	}
 }
 
@@ -187,6 +203,14 @@ func TestWaitStalledRecoversWhenTheAnswerArrives(t *testing.T) {
 func TestStartEffortProfileAndGuidance(t *testing.T) {
 	e := newEnv(t, startupAPI(readyScreen))
 	ctx := context.Background()
+	// The read-only profile needs its hook binary to exist.
+	if _, err := e.svc.Start(ctx, StartParams{ProjectDir: e.proj, Name: "nobin", Profile: ProfileReadOnly}); CodeOf(err) != CodeInternal {
+		t.Fatalf("missing hook binary: %v", err)
+	}
+	e.svc.cfg.Self = filepath.Join(t.TempDir(), "delegate")
+	if err := os.WriteFile(e.svc.cfg.Self, []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	wi, err := e.svc.Start(ctx, StartParams{ProjectDir: e.proj, Effort: "high", Profile: ProfileReadOnly})
 	if err != nil {
 		t.Fatal(err)
@@ -212,7 +236,7 @@ func TestStartEffortProfileAndGuidance(t *testing.T) {
 		}
 	}
 	b, _ := json.Marshal(settings)
-	for _, want := range []string{`"Edit"`, `"Write"`, `"/opt/delegate/bin/delegate hook read-only"`, `"PreToolUse"`, `"Bash(git push *)"`} {
+	for _, want := range []string{`"Edit"`, `"Write"`, `"` + e.svc.cfg.Self + ` hook read-only || exit 2"`, `"PreToolUse"`, `"Bash(git push *)"`} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("read-only settings lack %s: %s", want, b)
 		}
@@ -343,6 +367,8 @@ func TestRespondRepeatsALostPress(t *testing.T) {
 	e := newEnv(t, f)
 	seed(t, e, "w")
 	f.term.Status = hc.Status{State: "blocked", Kind: "permission"}
+	ms := int64(1000)
+	f.term.StatusMs = &ms
 	answerTries = 4
 	defer func() { answerTries = 1 }()
 	r, err := e.svc.Respond(context.Background(), "w", "yes", nil)
@@ -358,12 +384,71 @@ func TestRespondRepeatsALostPress(t *testing.T) {
 }
 
 func TestDialogSignatureIgnoresAnimation(t *testing.T) {
-	a := "✻ Running… (3s)\n" + permissionScreen
-	b := "✻ Running… (4s)\n" + strings.Replace(permissionScreen, "❯ 1. Yes\n  2.", "  1. Yes\n❯ 2.", 1)
+	rule := strings.Repeat("─", 60) + "\n"
+	a := "✻ Running… (3s)\n" + rule + permissionScreen
+	b := "✻ Running… (4s)\n" + rule + strings.Replace(permissionScreen, "❯ 1. Yes\n  2.", "  1. Yes\n❯ 2.", 1)
 	if dialogSignature(a) != dialogSignature(b) {
 		t.Errorf("same dialog, other spinner and highlight:\n%q\n%q", dialogSignature(a), dialogSignature(b))
 	}
 	if dialogSignature(a) == dialogSignature("● Done.\n❯ ") {
 		t.Error("a closed dialog must differ")
+	}
+	// The command is part of the dialog: a prompt for another command differs.
+	c := "✻ Running… (5s)\n" + rule + strings.Replace(permissionScreen, "git push origin main", "rm -rf build", 1)
+	if dialogSignature(a) == dialogSignature(c) {
+		t.Error("a dialog for another command must differ")
+	}
+}
+
+// A second prompt that looks the same (the same command again) comes with a
+// new status time from Herdr: it is never answered by a repeated press.
+func TestRespondDoesNotRepeatOnANewPrompt(t *testing.T) {
+	f := &fakeAPI{screens: []string{permissionScreen}}
+	ms := int64(1000)
+	f.term.StatusMs = &ms
+	presses := 0
+	f.onKeys = func(f *fakeAPI, _ []string) {
+		presses++
+		next := int64(2000) // the first prompt was answered; an identical one follows
+		f.term.StatusMs = &next
+	}
+	e := newEnv(t, f)
+	seed(t, e, "w")
+	f.term.Status = hc.Status{State: "blocked", Kind: "permission"}
+	f.term.StatusMs = &ms
+	answerTries = 4
+	defer func() { answerTries = 1 }()
+	r, err := e.svc.Respond(context.Background(), "w", "yes", nil)
+	if err != nil || presses != 1 || r.Status != StatusBlocked {
+		t.Fatalf("respond = %+v, %v, presses %d", r, err, presses)
+	}
+}
+
+// Two processes finishing the same startup at once press a dialog once.
+func TestConcurrentStartupAnswersOnce(t *testing.T) {
+	f := &fakeAPI{screens: []string{trustScreen}}
+	e := newEnv(t, f)
+	e.svc.cfg.StartupTimeout = time.Minute
+	w := seed(t, e, "w")
+	w.CodeMode, w.CreatedAt = "unknown", time.Now()
+	f.term.Status = hc.Status{}
+	if err := e.store.Update(func(m map[string]registry.Worker) error { m["w"] = w; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	other := New(f, e.store, e.svc.cfg)
+	other.pause = time.Millisecond
+	done := make(chan struct{})
+	for _, svc := range []*Service{e.svc, other} {
+		go func(svc *Service) {
+			_, _ = svc.Wait(context.Background(), "w", 100*time.Millisecond, 0)
+			done <- struct{}{}
+		}(svc)
+	}
+	<-done
+	<-done
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.keys) != 1 {
+		t.Fatalf("keys = %v, want one answer", f.keys)
 	}
 }

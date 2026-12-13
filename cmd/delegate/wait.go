@@ -127,8 +127,9 @@ func cmdHook(args []string) int {
 		return exitUsage
 	}
 	if err := readonly.Run(os.Stdin, os.Stdout, os.Getenv("CLAUDE_PROJECT_DIR")); err != nil {
-		fmt.Fprintln(os.Stderr, "delegate hook:", err)
-		return exitFailed
+		// Exit 2 makes Claude Code block the call: the hook fails closed.
+		fmt.Fprintln(os.Stderr, "delegate hook read-only failed, so the call is refused:", err)
+		return exitUsage
 	}
 	return 0
 }

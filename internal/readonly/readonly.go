@@ -17,6 +17,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 )
 
@@ -31,12 +33,12 @@ type Input struct {
 
 // Run reads one hook input from r and writes the decision to w: a deny with
 // the reason, or nothing. project is the project folder
-// ($CLAUDE_PROJECT_DIR, else the input's cwd). An input that does not parse
-// lets the call through: the permission rules still apply.
+// ($CLAUDE_PROJECT_DIR, else the input's cwd). It fails closed: an input
+// that does not parse is denied.
 func Run(r io.Reader, w io.Writer, project string) error {
 	var in Input
 	if err := json.NewDecoder(r).Decode(&in); err != nil {
-		return nil //nolint:nilerr // let the call through; see above
+		return deny(w, "its hook could not read the call ("+err.Error()+")")
 	}
 	if in.ToolName != "Bash" || strings.TrimSpace(in.ToolInput.Command) == "" {
 		return nil
@@ -52,6 +54,10 @@ func Run(r io.Reader, w io.Writer, project string) error {
 	if reason == "" {
 		return nil
 	}
+	return deny(w, reason)
+}
+
+func deny(w io.Writer, reason string) error {
 	out := map[string]any{"hookSpecificOutput": map[string]any{
 		"hookEventName":            "PreToolUse",
 		"permissionDecision":       "deny",
@@ -68,7 +74,7 @@ func Judge(command, cwd, project string) string {
 }
 
 func judge(command, cwd, project string, depth int) string {
-	for _, seg := range segments(command) {
+	for _, seg := range segments(stripHeredocs(command)) {
 		words := fields(seg)
 		if why := redirects(words, cwd, project); why != "" {
 			return why
@@ -109,7 +115,7 @@ func segments(s string) []string {
 		case r == '\'' || r == '"':
 			quote = r
 			b.WriteRune(r)
-		case r == '\\' && i+1 < len(rs):
+		case r == '\\' && escapes && i+1 < len(rs):
 			b.WriteRune(r)
 			i++
 			b.WriteRune(rs[i])
@@ -168,7 +174,7 @@ func fields(s string) []string {
 		case r == '\'' || r == '"':
 			quote = r
 			inWord = true
-		case r == '\\' && i+1 < len(rs):
+		case r == '\\' && escapes && i+1 < len(rs):
 			i++
 			b.WriteRune(rs[i])
 			inWord = true
@@ -196,6 +202,79 @@ func fields(s string) []string {
 	}
 	emit()
 	return out
+}
+
+// escapes: a backslash escapes the next character, as in a POSIX shell. On
+// Windows paths use backslashes, so there it is an ordinary character
+// outside quotes.
+var escapes = runtime.GOOS != "windows"
+
+type heredoc struct {
+	delim string
+	tabs  bool
+}
+
+// stripHeredocs removes the bodies of here-documents (<<EOF ... EOF): they
+// are data, not commands, and an apostrophe or a "> quote" in them must not
+// be read as shell.
+func stripHeredocs(s string) string {
+	if !strings.Contains(s, "<<") {
+		return s
+	}
+	var out strings.Builder
+	lines := strings.SplitAfter(s, "\n")
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		out.WriteString(line)
+		var pending []heredoc
+		var quote rune
+		rs := []rune(line)
+		for j := 0; j < len(rs); j++ {
+			r := rs[j]
+			switch {
+			case quote != 0:
+				if r == quote {
+					quote = 0
+				}
+			case r == '\'' || r == '"':
+				quote = r
+			case r == '<' && j+1 < len(rs) && rs[j+1] == '<' && (j+2 >= len(rs) || rs[j+2] != '<'):
+				j += 2
+				tabs := j < len(rs) && rs[j] == '-'
+				if tabs {
+					j++
+				}
+				for j < len(rs) && (rs[j] == ' ' || rs[j] == '\t') {
+					j++
+				}
+				var d strings.Builder
+				for j < len(rs) && !strings.ContainsRune(" \t\r\n;|&<>()", rs[j]) {
+					if rs[j] != '\'' && rs[j] != '"' && rs[j] != '\\' {
+						d.WriteRune(rs[j])
+					}
+					j++
+				}
+				j--
+				if d.Len() > 0 {
+					pending = append(pending, heredoc{d.String(), tabs})
+				}
+			}
+		}
+		for _, h := range pending { // skip each body, up to its delimiter
+			for i+1 < len(lines) {
+				i++
+				body := strings.TrimRight(lines[i], "\r\n")
+				if h.tabs {
+					body = strings.TrimLeft(body, "\t")
+				}
+				if body == h.delim {
+					out.WriteString("\n")
+					break
+				}
+			}
+		}
+	}
+	return out.String()
 }
 
 func isDigits(s string) bool {
@@ -253,6 +332,44 @@ var wrappers = map[string]bool{
 	"nohup": true, "time": true, "timeout": true, "xargs": true, "doas": true, "caffeinate": true,
 }
 
+// wrapperArgs are the options of wrappers that take a value.
+var wrapperArgs = map[string]map[string]bool{
+	"xargs":   {"-I": true, "-n": true, "-L": true, "-P": true, "-s": true, "-E": true, "-d": true, "-a": true, "-J": true, "-R": true},
+	"sudo":    {"-u": true, "-g": true, "-C": true, "-D": true, "-h": true, "-p": true, "-U": true, "-r": true, "-t": true},
+	"doas":    {"-u": true, "-C": true},
+	"env":     {"-u": true, "-C": true, "-S": true},
+	"nice":    {"-n": true},
+	"timeout": {"-s": true, "-k": true},
+}
+
+// skipWrapperOptions drops a wrapper's options (and their values) and
+// returns the wrapped command.
+func skipWrapperOptions(base string, words []string) []string {
+	for len(words) > 0 {
+		a := words[0]
+		switch {
+		case wrapperArgs[base][a]:
+			words = words[min(2, len(words)):]
+		case strings.HasPrefix(a, "-"),
+			base == "timeout" && isDigits(strings.TrimRight(a, "smhd")),
+			base == "env" && strings.Contains(a, "="):
+			words = words[1:]
+		default:
+			return words
+		}
+	}
+	return words
+}
+
+// writeFlags make a tool write the files it reads (formatters, linters).
+var writeFlags = map[string]bool{"--write": true, "--fix": true, "--in-place": true}
+
+// perlInPlace and sedInPlace are switch clusters that hold -i.
+var (
+	perlInPlace = regexp.MustCompile(`^-[pnlaw0]*i`)
+	sedInPlace  = regexp.MustCompile(`^-[nrEsuz]*i`)
+)
+
 // writers write the files they name.
 var writers = map[string]bool{
 	"rm": true, "rmdir": true, "unlink": true, "mv": true, "cp": true, "touch": true, "mkdir": true,
@@ -273,14 +390,13 @@ var gitWrites = map[string]bool{
 var installers = map[string]map[string]bool{
 	"npm":   {"install": true, "i": true, "ci": true, "add": true, "uninstall": true, "remove": true, "update": true, "link": true},
 	"pnpm":  {"install": true, "i": true, "add": true, "remove": true, "update": true, "up": true},
-	"yarn":  {"install": true, "add": true, "remove": true, "upgrade": true, "": true},
+	"yarn":  {"install": true, "add": true, "remove": true, "upgrade": true},
 	"bun":   {"install": true, "i": true, "add": true, "remove": true, "update": true},
 	"pip":   {"install": true, "uninstall": true},
 	"pip3":  {"install": true, "uninstall": true},
 	"uv":    {"add": true, "remove": true, "sync": true, "lock": true, "pip": true},
-	"go":    {"get": true, "mod": true, "generate": true, "fmt": true},
-	"cargo": {"add": true, "remove": true, "update": true, "fmt": true},
-	"gofmt": {"-w": true},
+	"go":    {"get": true, "mod tidy": true, "mod edit": true, "mod init": true, "mod vendor": true, "generate": true, "fmt": true, "work": true},
+	"cargo": {"add": true, "remove": true, "update": true, "fmt": true, "fix": true},
 }
 
 func judgeWords(words []string, cwd, project string, depth int) string {
@@ -292,12 +408,9 @@ func judgeWords(words []string, cwd, project string, depth int) string {
 			words = words[1:]
 			continue
 		}
-		if wrappers[filepath.Base(w)] {
-			viaXargs = viaXargs || filepath.Base(w) == "xargs"
-			words = words[1:]
-			for len(words) > 0 && (strings.HasPrefix(words[0], "-") || isDigits(strings.TrimRight(words[0], "smhd"))) {
-				words = words[1:]
-			}
+		if base := filepath.Base(w); wrappers[base] {
+			viaXargs = viaXargs || base == "xargs"
+			words = skipWrapperOptions(base, words[1:])
 			continue
 		}
 		break
@@ -307,6 +420,11 @@ func judgeWords(words []string, cwd, project string, depth int) string {
 	}
 	name := filepath.Base(words[0])
 	args := words[1:]
+	for _, a := range args {
+		if writeFlags[a] {
+			return fmt.Sprintf("`%s %s` rewrites files", name, a)
+		}
+	}
 	switch {
 	case (name == "sh" || name == "bash" || name == "zsh" || name == "dash") && len(args) >= 2 && args[0] == "-c":
 		if depth < 3 {
@@ -315,6 +433,13 @@ func judgeWords(words []string, cwd, project string, depth int) string {
 		return ""
 	case name == "cd" && len(args) == 1:
 		return ""
+	case name == "patch":
+		for _, a := range args {
+			if a == "--dry-run" || a == "-C" || a == "--check" {
+				return ""
+			}
+		}
+		return "`patch` changes files"
 	case writers[name] && viaXargs:
 		return fmt.Sprintf("`xargs %s` changes files it reads from its input", name)
 	case writers[name]:
@@ -343,13 +468,16 @@ func judgeWords(words []string, cwd, project string, depth int) string {
 				return fmt.Sprintf("`dd` writes %s", p)
 			}
 		}
-	case name == "find":
-		for _, a := range args {
-			if a == "-delete" || a == "-exec" || a == "-execdir" || a == "-ok" || a == "-fprint" {
-				return fmt.Sprintf("`find %s` may change files", a)
-			}
+	case name == "sort" || name == "curl" || name == "wget" || name == "go" && len(args) > 0 && args[0] == "build":
+		if p, ok := outputFile(name, args); ok && inside(p, cwd, project) {
+			return fmt.Sprintf("`%s` writes %s", name, p)
 		}
+	case name == "find":
+		return judgeFind(args, cwd, project, depth)
 	case name == "git":
+		if dir := gitDir(args); dir != "" && !inside(dir, cwd, project) {
+			return "" // another repository, outside the project
+		}
 		sub := gitSubcommand(args)
 		if gitWrites[sub] {
 			if sub == "branch" || sub == "tag" || sub == "config" || sub == "stash" || sub == "worktree" || sub == "notes" {
@@ -359,24 +487,102 @@ func judgeWords(words []string, cwd, project string, depth int) string {
 			}
 			return fmt.Sprintf("`git %s` changes the repository", sub)
 		}
+	case name == "gofmt" || name == "goimports" || name == "rustfmt" && !hasArg(args, "--check"):
+		if name == "rustfmt" || hasArg(args, "-w") {
+			return fmt.Sprintf("`%s` rewrites files", name)
+		}
 	case installers[name] != nil:
 		sub := ""
 		if s := nonFlags(args); len(s) > 0 {
 			sub = s[0]
-		}
-		if name == "gofmt" {
-			for _, a := range args {
-				if a == "-w" || a == "-l=false" {
-					return "`gofmt -w` rewrites files"
-				}
+			if len(s) > 1 && installers[name][sub+" "+s[1]] {
+				return fmt.Sprintf("`%s %s %s` changes the project's files", name, sub, s[1])
 			}
-			return ""
 		}
-		if installers[name][sub] {
+		switch {
+		case name == "yarn" && len(args) == 0:
+			return "`yarn` installs packages"
+		case name == "cargo" && sub == "fmt" && hasArg(args, "--check"):
+			return ""
+		case name == "uv" && sub == "pip" && len(nonFlags(args)) > 1:
+			if s := nonFlags(args)[1]; s == "install" || s == "uninstall" || s == "sync" {
+				return fmt.Sprintf("`uv pip %s` changes the environment", s)
+			}
+		case installers[name][sub]:
 			return fmt.Sprintf("`%s %s` changes the project's files", name, sub)
 		}
 	}
 	return ""
+}
+
+func hasArg(args []string, want string) bool {
+	for _, a := range args {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
+// outputFile is the file a sort, curl, wget or go build call writes: its
+// -o / --output value (curl -O and wget without -O write into the current
+// folder).
+func outputFile(name string, args []string) (string, bool) {
+	for i, a := range args {
+		switch {
+		case (a == "-o" || a == "--output") && i+1 < len(args):
+			return args[i+1], true
+		case strings.HasPrefix(a, "--output="):
+			return strings.TrimPrefix(a, "--output="), true
+		case name == "wget" && strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.HasSuffix(a, "O-"):
+			return "", false // -O- / -qO-: to stdout
+		case name == "wget" && strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.HasSuffix(a, "O") && i+1 < len(args):
+			if args[i+1] == "-" {
+				return "", false
+			}
+			return args[i+1], true
+		case name == "curl" && (a == "-O" || a == "--remote-name"):
+			return ".", true
+		}
+	}
+	if name == "wget" {
+		return ".", true
+	}
+	return "", false
+}
+
+// judgeFind refuses find -delete and judges the command of -exec, -execdir
+// and -ok, with {} standing for files found in the project.
+func judgeFind(args []string, cwd, project string, depth int) string {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-delete", "-fprint", "-fprintf", "-fls":
+			return fmt.Sprintf("`find %s` changes files", args[i])
+		case "-exec", "-execdir", "-ok", "-okdir":
+			var cmd []string
+			for i++; i < len(args) && args[i] != ";" && args[i] != "+"; i++ {
+				cmd = append(cmd, args[i])
+			}
+			if why := judgeWords(cmd, cwd, project, depth+1); why != "" {
+				return "`find -exec` runs a command that " + strings.TrimPrefix(why, "the command ")
+			}
+		}
+	}
+	return ""
+}
+
+// gitDir is the folder a git call works in (-C dir), or "".
+func gitDir(args []string) string {
+	dir := ""
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-C" {
+			dir = args[i+1]
+			i++
+		} else if !strings.HasPrefix(args[i], "-") {
+			break
+		}
+	}
+	return dir
 }
 
 // gitSubcommand skips git's global options (-C dir, -c k=v, --git-dir=...).
@@ -432,15 +638,13 @@ func listsOnly(sub string, args []string) bool {
 }
 
 func inPlace(name string, args []string) bool {
+	re := sedInPlace
+	if name == "perl" {
+		re = perlInPlace
+	}
 	for _, a := range args {
-		if a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
+		if a == "--in-place" || strings.HasPrefix(a, "--in-place=") || re.MatchString(a) {
 			return true
-		}
-		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "i") {
-			if name == "sed" || name == "gsed" {
-				return a == "-i" || strings.HasPrefix(a, "-i") || strings.HasSuffix(a, "i")
-			}
-			return true // perl -i, -pi, -pie
 		}
 	}
 	return false

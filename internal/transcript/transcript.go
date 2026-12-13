@@ -241,20 +241,26 @@ func Parse(r io.Reader) ([]Turn, error) {
 				case e.Type == "user":
 					// After a task-notification the session answers anew:
 					// the answer is what it writes from there on.
-					notified, started := noteBackground(e, finished, taskTool)
-					if notified {
-						textSinceTool = textSinceTool[:0]
-						if cur != nil {
-							cur.Finished = false // a new response, closed by its own turn_duration
-						}
+					if e.Sidechain { // a subagent's own records
+						break
 					}
-					if cur != nil && !e.Sidechain {
+					ended, started := noteBackground(e, finished, taskTool)
+					// The session answers anew after a notification for work
+					// this turn started: the answer is what it writes from
+					// there on, closed by its own turn_duration. A
+					// notification for an earlier task's work does not touch
+					// this turn's answer.
+					if cur != nil && cur.owns(ended) {
+						textSinceTool = textSinceTool[:0]
+						cur.Finished = false
+					}
+					if cur != nil {
 						for _, id := range started {
 							cur.background = append(cur.background, bgTask{toolUseID: id, label: candidates[id]})
 						}
-					}
-					if cur != nil && isInterrupt(e) {
-						cur.Interrupted = true
+						if isInterrupt(e) {
+							cur.Interrupted = true
+						}
 					}
 				case cur == nil:
 				case e.Type == "assistant":
@@ -365,12 +371,11 @@ var (
 
 // noteBackground reads a user record for background work: the tool calls
 // whose result says they went to the background (started, with the task id
-// they got), and the task-notifications that report a background task as
-// ended (notified).
-func noteBackground(e Entry, finished map[string]bool, taskTool map[string]string) (notified bool, started []string) {
+// they got), and the tool calls that task-notifications report as ended.
+func noteBackground(e Entry, finished map[string]bool, taskTool map[string]string) (ended, started []string) {
 	var m message
 	if json.Unmarshal(e.Message, &m) != nil {
-		return false, nil
+		return nil, nil
 	}
 	var texts []string
 	var s string
@@ -379,7 +384,7 @@ func noteBackground(e Entry, finished map[string]bool, taskTool map[string]strin
 	} else {
 		var blocks []block
 		if json.Unmarshal(m.Content, &blocks) != nil {
-			return false, nil
+			return nil, nil
 		}
 		for _, b := range blocks {
 			switch b.Type {
@@ -395,19 +400,34 @@ func noteBackground(e Entry, finished map[string]bool, taskTool map[string]strin
 	}
 	for _, t := range texts {
 		for _, n := range notificationRe.FindAllStringSubmatch(t, -1) {
-			notified = true
 			if st := notifStatusRe.FindStringSubmatch(n[1]); st != nil && st[1] == "running" {
 				continue
 			}
 			if id := notifToolRe.FindStringSubmatch(n[1]); id != nil {
 				finished[id[1]] = true
+				ended = append(ended, id[1])
 			}
 			if id := notifTaskRe.FindStringSubmatch(n[1]); id != nil {
-				finished[firstNonEmpty(taskTool[id[1]], id[1])] = true
+				tool := firstNonEmpty(taskTool[id[1]], id[1])
+				finished[tool] = true
+				ended = append(ended, tool)
 			}
 		}
 	}
-	return notified, started
+	return ended, started
+}
+
+// owns reports whether one of the tool calls ended is background work this
+// turn started.
+func (t *Turn) owns(ended []string) bool {
+	for _, id := range ended {
+		for _, b := range t.background {
+			if b.toolUseID == id {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // backgroundTaskID is the id of the background task a tool result reports
