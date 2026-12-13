@@ -148,9 +148,18 @@ func TestDelegateEndToEnd(t *testing.T) {
 	if _, err := os.Stat(marker); err == nil {
 		t.Errorf("deny rule failed: the piped shell ran (%s exists); answer: %v", marker, d["result"])
 	}
-	if r, ok := d["result"].(map[string]any); ok {
-		t.Logf("pipe to sh: %v", r["answer"])
+	// The file could also be missing because the model or the auto-mode
+	// classifier stopped the command: require the rule's own refusal.
+	gr := s.call("get_result", map[string]any{"worker": worker}, false)
+	tp, _ := gr["transcript_path"].(string)
+	raw, err := os.ReadFile(tp)
+	if err != nil {
+		t.Fatalf("read transcript: %v", err)
 	}
+	if !strings.Contains(string(raw), "Permission to use Bash with command sh has been denied") {
+		t.Errorf("no deny-rule refusal for sh in %s; answer: %v", tp, gr["answer"])
+	}
+	t.Logf("pipe to sh: %v", gr["answer"])
 
 	stopped := s.call("stop_worker", map[string]any{"worker": worker}, false)
 	if stopped["stopped"] != true {

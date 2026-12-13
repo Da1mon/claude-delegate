@@ -95,7 +95,7 @@ One task goes like this. `send_task` pastes the prompt into the worker's termina
 | `send_task` | `worker`, `prompt` (one starting with `/`, `!` or `#` gets a `Task: ` prefix, so Claude Code doesn't read it as a command) | `task_id`, `status: working` |
 | `wait` | `worker`, `timeout_s?` (1–50, default 45), `max_chars?` | `status`: `done` (with `result`), `blocked` (with `question` and `screen`), `timeout`, `error`, `dead`, `idle` (ready, no task, or the task did not start) |
 | `get_result` | `worker`, `task_id?`, `max_chars?` (8000) | `answer`, `truncated`, `finished`, `code_mode_used`, `repl_calls`, `tool_calls`, `tools`, `output_tokens`, `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` (each response counted once), `duration_ms`, `transcript_path` |
-| `respond` | `worker`, `answer` (`yes`, `no`, option number, or text for a question) or `keys` (`enter`, `esc`, arrows, `tab`, `space`, `1`–`9`, `y`, `n`) | what was sent and the new `status`; works only while the worker is `blocked`, and a permission prompt takes no free text |
+| `respond` | `worker`, `answer` (`yes`, `no`, option number, or text for a question) or `keys` (`enter`, `esc`, arrows, `tab`, `space`, `1`–`9`, `y`, `n`) | what was sent and the new `status`; works only while the worker is `blocked`, and a permission prompt takes no free text; during startup `keys` also work, e.g. for the trust dialog with `DELEGATE_TRUST_FOLDER=0` |
 | `stop_worker` | `worker` | `stopped`, `session_id`, a `resume` command to continue by hand |
 
 Errors come back as a result with `isError` and JSON `{code, message, hint, screen?}`:
@@ -118,10 +118,16 @@ Errors come back as a result with `isError` and JSON `{code, message, hint, scre
 
 Workers run in auto mode. They get the rules in [`internal/delegate/worker-settings.json`](internal/delegate/worker-settings.json) via `--settings`, and these rules apply only to workers, not to your own sessions:
 
-- **ask**: `git push` (also `git -C <dir> push`), `git reset --hard`, `git clean`, `git branch -D`, recursive or forced `rm` (`rm -r…`, `rm -R…`, `rm -f…`, flags after the path, `/bin/rm`), `find … -delete`, `sudo`. The worker goes `blocked`; Desktop shows you the command and passes your decision with `respond`.
+- **ask**: `git push` (also `git -C <dir> push`), `git reset --hard`, `git clean`, `git branch -D`, recursive `rm` (`rm -r`, `rm -R`, `rm -rf`, `rm -fr`, also with the flags after the path or as `/bin/rm`), `find … -delete`, `sudo`. A plain `rm -f file` is left to the worker's auto mode, so workers don't stop on every temp file.
 - **deny**: a bare shell reading its input (`sh`, `bash`, `zsh`, also with `-` or `-s`). Claude Code checks each part of a pipeline separately, so this is what stops `curl … | sh`.
 
 The e2e test runs a real Code Mode worker and checks that `git push` and `git -C . push` stop for approval and that `echo 'touch x' | sh` is denied and creates nothing.
+
+**Who answers a `blocked` worker.** The orchestrating chat in Claude Desktop sees `blocked` and decides. Its instructions let it approve by itself an action that stays inside the worker's project folder and can be undone there (deleting build output or temp folders in it). Anything irreversible or outside the folder (`git push`, `git reset --hard`, `git clean`, deleting outside the folder, `sudo`) it must bring to you. Keep in mind:
+
+- The orchestrator is a model too. Text planted in a file, web page or tool output could talk it into approving more than you would. Its instructions tell it to ignore such text, but that is not a guarantee.
+- Claude Desktop has no auto mode: no separate classifier checks the chat's decisions, the chat itself decides. The auto-mode classifier runs only inside the worker (Claude Code).
+- With nobody at the computer (overnight runs), a worker that needs your decision stays `blocked` until you answer.
 
 These rules are a safety net against accidents, not a security boundary. Claude Code's docs say a Bash rule covers the usual way to write a command and can be bypassed by another spelling, and in auto mode the classifier judges a Code Mode script as a whole. Start workers only in folders you trust; `DELEGATE_ALLOWED_ROOTS` limits which ones.
 

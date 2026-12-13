@@ -418,7 +418,8 @@ func (s *Service) awaitReady(ctx context.Context, w registry.Worker, budget time
 		case strings.Contains(screen, markTrust) && !answeredTrust:
 			if !s.cfg.TrustFolder {
 				return "", "", &Error{Code: CodeStartupStuck, Message: "Claude Code asks whether to trust the folder",
-					Hint: "Ask the user, then answer with respond, or run claude in this folder once by hand.", Screen: screen}
+					Hint: "Ask the user. To trust it: respond with keys [\"down\",\"enter\"], then call wait; " +
+						"otherwise stop_worker.", Screen: screen}
 			}
 			if err := s.api.Keys(ctx, w.Terminal, []string{"down", "enter"}); err != nil {
 				return "", "", fromHC(err, w.ID)
@@ -617,7 +618,7 @@ func (s *Service) Wait(ctx context.Context, id string, timeout time.Duration, ma
 		out.Status = StatusBlocked
 		out.Question = strings.TrimSpace(strings.Join(nonEmpty(t.Status.Kind, t.Status.Msg), ": "))
 		out.Screen = tail(s.screen(ctx, w.Terminal, 0), 30)
-		out.Hint = "The worker asks for permission or input. Show the user the question and the command, and call respond (yes, no, an option number or text) only after the user decides."
+		out.Hint = "The worker asks for permission or input. You may approve an action confined to the project folder; for anything irreversible or outside it (push, reset --hard, clean, sudo, deletes outside the folder) ask the user, then call respond (yes, no, an option number or text)."
 	case st == StatusError:
 		out.Status = StatusError
 		out.Screen = tail(s.screen(ctx, w.Terminal, 0), 30)
@@ -757,7 +758,11 @@ func (s *Service) Respond(ctx context.Context, id, answer string, keys []string)
 	if st == StatusDead {
 		return RespondResult{}, errf(CodeWorkerDead, "", "worker %q's terminal has exited", id)
 	}
-	if st != StatusBlocked {
+	// During startup (code mode still unknown) a dialog may not report a
+	// status, e.g. the folder-trust question with DELEGATE_TRUST_FOLDER=0:
+	// keys are allowed then too.
+	starting := w.CodeMode == "unknown" && len(keys) > 0
+	if st != StatusBlocked && !starting {
 		return RespondResult{}, errf(CodeWorkerNotBlocked, "Use send_task for a new task.",
 			"worker %q is not waiting for an answer (status %s)", id, st)
 	}

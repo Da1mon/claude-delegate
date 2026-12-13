@@ -196,9 +196,9 @@ func checkCodeModeSetting(e Env) Check {
 		return c
 	}
 	// Workers get the variable from delegate anyway; the global setting
-	// keeps it on for sessions Herdr recovers after a restart.
+	// keeps it on when you resume a worker's session by hand.
 	c.Level, c.Detail = Warn, CodeModeEnv+" is not set in "+e.SettingsPath()+
-		" (workers still get it; sessions Herdr recovers after a restart will not)"
+		" (workers still get it; a worker session you resume by hand with claude --resume will not)"
 	c.Fix = "delegate setup"
 	return c
 }
