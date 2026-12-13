@@ -545,8 +545,12 @@ func TestHelpers(t *testing.T) {
 	if u := newUUID(); len(u) != 36 || u[14] != '4' {
 		t.Errorf("uuid = %q", u)
 	}
-	s, err := WorkerSettingsJSON()
-	if err != nil || !strings.Contains(s, `"Bash(git push *)"`) || strings.Contains(s, "\n") {
+	s, err := WorkerSettingsJSON(true)
+	if err != nil || !strings.Contains(s, `"Bash(git push *)"`) || strings.Contains(s, "\n") ||
+		!strings.Contains(s, `"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE":"1"`) {
 		t.Errorf("settings = %q %v", s, err)
+	}
+	if s, err := WorkerSettingsJSON(false); err != nil || !strings.Contains(s, `"CLAUDE_CODE_EXPERIMENTAL_CODE_MODE":"0"`) {
+		t.Errorf("settings without Code Mode = %q %v", s, err)
 	}
 }
