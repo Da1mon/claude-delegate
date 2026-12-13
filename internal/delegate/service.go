@@ -1054,17 +1054,19 @@ func (s *Service) pickOption(ctx context.Context, w registry.Worker, a string, y
 var answerSettle = 1500 * time.Millisecond
 
 // afterAnswer waits briefly until the answered dialog is gone (the status
-// leaves blocked, or the screen changes), so that a wait right after
-// respond does not report the same question again. changed is false when
-// the worker is still blocked on the same screen.
+// leaves blocked, or the dialog on screen changes), so that a wait right
+// after respond does not report the same question again. changed is false
+// when the worker is still blocked on the same dialog. Only the dialog is
+// compared: Claude Code animates other parts of the screen.
 func (s *Service) afterAnswer(ctx context.Context, terminal, before string) (t hc.Terminal, changed bool, err error) {
 	deadline := time.Now().Add(answerSettle)
+	was := dialogSignature(before)
 	for {
 		t, err = s.api.Get(ctx, terminal)
 		if err != nil || statusOf(t) != StatusBlocked {
 			return t, true, err
 		}
-		if s.screen(ctx, terminal, 0) != before {
+		if dialogSignature(s.screen(ctx, terminal, 0)) != was {
 			return t, true, nil
 		}
 		if time.Now().After(deadline) {
@@ -1108,6 +1110,31 @@ func dialogOptions(screen string) dialog {
 		}
 	}
 	return d
+}
+
+// dialogSignature is the dialog at the end of the screen: its question (the
+// line above option 1) and its options, the highlight left out. With
+// no options on screen it is the last lines of the screen.
+func dialogSignature(screen string) string {
+	lines := strings.Split(tail(screen, 40), "\n")
+	first, last := -1, -1
+	for i, l := range lines {
+		if m := optionRe.FindStringSubmatch(l); m != nil {
+			if m[1] == "1" {
+				first = i
+			}
+			last = i
+		}
+	}
+	if first < 0 {
+		return tail(screen, 5)
+	}
+	var b strings.Builder
+	for _, l := range lines[max(first-1, 0) : last+1] {
+		b.WriteString(strings.TrimSpace(highlightRe.ReplaceAllString(l, "")))
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 // kilo writes a token count as 123k.

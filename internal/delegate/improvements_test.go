@@ -356,3 +356,14 @@ func TestRespondRepeatsALostPress(t *testing.T) {
 		t.Fatalf("respond = %+v, %v, presses %d", r, err, presses)
 	}
 }
+
+func TestDialogSignatureIgnoresAnimation(t *testing.T) {
+	a := "✻ Running… (3s)\n" + permissionScreen
+	b := "✻ Running… (4s)\n" + strings.Replace(permissionScreen, "❯ 1. Yes\n  2.", "  1. Yes\n❯ 2.", 1)
+	if dialogSignature(a) != dialogSignature(b) {
+		t.Errorf("same dialog, other spinner and highlight:\n%q\n%q", dialogSignature(a), dialogSignature(b))
+	}
+	if dialogSignature(a) == dialogSignature("● Done.\n❯ ") {
+		t.Error("a closed dialog must differ")
+	}
+}
